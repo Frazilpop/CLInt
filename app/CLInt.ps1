@@ -4838,6 +4838,7 @@ function Show-VideoMenu($v) {
     $path = [string]$v.Path
     $k = $path.ToLower()
     $changed = $false
+    $notice = $null
     while ($true) {
         $plays = 0
         if ($script:watchMap[$k]) { try { $plays = [int]$script:watchMap[$k].Plays } catch {} }
@@ -4893,6 +4894,8 @@ function Show-VideoMenu($v) {
             'pos'  { Set-Resume $path 0 }
         }
         $changed = $true
+        # Done with this video, so done with its menu - nothing left to nudge.
+        if ($acts[$c] -eq 'complete') { $notice = "$([System.IO.Path]::GetFileName($path)) marked as completed."; break }
     }
     if ($changed) {
         # Tags and the CURRENTLY WATCHING section both move: a cleared
@@ -4905,6 +4908,7 @@ function Show-VideoMenu($v) {
         Snap-Viewport
     }
     Draw-All
+    if ($notice) { Show-Notice $notice }
 }
 
 # SETTINGS actions on a configured tab: rename, reorder, retarget, remove.
