@@ -371,6 +371,16 @@ public class ClintOsdForm : Form {
         // video, which is exactly the sort of thing the menu never does.
         SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint |
                  ControlStyles.UserPaint, true);
+        // The bar on it takes clicks and drags now. A selectable form
+        // focuses itself on a mouse-down, and focusing a top-level window
+        // activates it - which would take the keyboard off the player.
+        SetStyle(ControlStyles.Selectable, false);
+    }
+    protected override void WndProc(ref Message m) {
+        // WM_MOUSEACTIVATE -> MA_NOACTIVATE: the click is delivered, the
+        // player keeps the foreground.
+        if (m.Msg == 0x21) { m.Result = (IntPtr)3; return; }
+        base.WndProc(ref m);
     }
     protected override bool ShowWithoutActivation { get { return true; } }
     protected override CreateParams CreateParams {
@@ -451,6 +461,19 @@ $script:seekGuard = 0
 # point while it lasted.
 $script:pausedAt   = 0
 $script:pausedAway = $false
+# The seek bar under the mouse (see the OSD's mouse handlers). barHit is
+# where the last paint put the bar, in the strip's own pixels; dragging is
+# up from a press on it until the button comes back up, and dragSec is the
+# spot the pointer is asking for.
+$script:barHit     = $null
+$script:dragging   = $false
+$script:dragSec    = 0
+$script:dragSeekAt = 0
+# The pointer, for showing it (and the strip) when it moves and putting it
+# away again fullscreen once it has sat still.
+$script:mousePos   = $null
+$script:mouseAt    = 0
+$MOUSE_IDLE_MS     = 3000
 
 # Sibling episodes, in the order the browser lists them, so LB/RB walks the
 # season the same way the menu does.
@@ -1011,11 +1034,13 @@ $osd.Add_Paint({
     $name = Fit ([System.IO.Path]::GetFileNameWithoutExtension($script:current)) ($right - $c0 + 1)
     Write-Cell $g $c0 $rName $name $ink.Logo
 
-    # Elapsed, bar, total on one row. Progress in characters rather than a
-    # painted rectangle - same reason the menu draws '/\ more' instead of a
-    # scrollbar - and the elapsed side is padded to the total's width so the
-    # bar's ends stay put as the clock runs rather than jittering a column
-    # every time the minutes gain a digit.
+    # Elapsed, bar, total on one row. The ends stay characters - the
+    # brackets and the clocks sit on the grid like everything else - but the
+    # track between them is drawn to the pixel: a bar of '#' moved a whole
+    # cell at a time, a minute or more of film per step, and could not say
+    # where a click on it would land. The elapsed side is padded to the
+    # total's width so the bar's ends stay put as the clock runs rather
+    # than jittering a column every time the minutes gain a digit.
     $tot = Format-Time $script:lastLen
     $el  = (Format-Time $script:lastTime).PadLeft($tot.Length)
     $frac = 0.0
@@ -1025,19 +1050,120 @@ $osd.Add_Paint({
     $barX = $c0 + $el.Length + 1
     $barW = $right - $tot.Length - $barX          # room for '[', track, ']'
     if ($barW -ge 8) {
-        Write-Cell $g $c0 $rBar $el $ink.Info
+        # Mid-drag the clock shows where the pointer is asking for, in the
+        # notice colour, so it reads as "going to" rather than "at".
+        Write-Cell $g $c0 $rBar $el $(if ($script:dragging) { $ink.Notice } else { $ink.Info })
         Write-Cell $g ($right - $tot.Length + 1) $rBar $tot $ink.Info
-        $inner = $barW - 2
-        $fill  = [int][Math]::Round($inner * $frac)
-        Write-Cell $g $barX $rBar ('[' + ('-' * $inner) + ']') $ink.Hint
-        if ($fill -gt 0) { Write-Cell $g ($barX + 1) $rBar ('#' * $fill) $ink.Accent }
+        Write-Cell $g $barX $rBar '[' $ink.Hint
+        Write-Cell $g ($barX + $barW - 1) $rBar ']' $ink.Hint
+
+        $cellW = $script:cw
+        $cellH = $script:ch
+        $yRow = $script:padTop + $rBar * $cellH
+        $mid  = $yRow + [int]($cellH / 2)
+        # A third of a cell clear of each bracket, so the track reads as
+        # held between them rather than running into them.
+        $gap  = [Math]::Max(2, [int]($cellW / 3))
+        $tx0  = ($barX + 1) * $cellW + $gap
+        $tw   = [Math]::Max(1, ($barW - 2) * $cellW - 2 * $gap)
+        $th   = [Math]::Max(2, [int]($cellH * 0.16))
+        $fill = [int][Math]::Round($tw * $frac)
+        # The playhead: a block about half a cell wide and most of a row
+        # tall, the same shape the menu's own cursor bar would make.
+        $kw   = [Math]::Max(3, [int]($cellW * 0.6))
+        $kh   = [Math]::Max(4, [int]($cellH * 0.62))
+        $kx   = [Math]::Max($tx0, [Math]::Min($tx0 + $tw - $kw, $tx0 + $fill - [int]($kw / 2)))
+        $bTrack = New-Object Drawing.SolidBrush($ink.Hint)
+        $bFill  = New-Object Drawing.SolidBrush($ink.Accent)
+        try {
+            $g.FillRectangle($bTrack, $tx0, $mid - [int]($th / 2), $tw, $th)
+            if ($fill -gt 0) { $g.FillRectangle($bFill, $tx0, $mid - [int]($th / 2), $fill, $th) }
+            $g.FillRectangle($bFill, $kx, $mid - [int]($kh / 2), $kw, $kh)
+        } finally { $bTrack.Dispose(); $bFill.Dispose() }
+
+        # Where a press counts, for the mouse handlers: the whole bar from
+        # bracket to bracket, and a generous band either side of its row -
+        # a strip this thin is a small target for a thumb on a touchscreen.
+        $script:barHit = @{
+            TX0 = $tx0; TW = $tw
+            Left = $barX * $cellW; Right = ($barX + $barW) * $cellW
+            Top = $yRow - [int]($cellH * 0.5); Bottom = $yRow + $cellH + [int]($cellH * 0.5)
+        }
     } else {
         # Too narrow for a bar worth looking at: the numbers alone, then.
+        $script:barHit = $null
         Write-Cell $g $c0 $rBar (Fit "$el / $tot" ($right - $c0 + 1)) $ink.Info
     }
 
     if ($script:hint) { Write-Cell $g $c0 $rHint $script:hint $ink.Hint }
 })
+
+# Click or drag the bar to go anywhere in the film. The strip is a window
+# of its own over the video, so unlike the picture (see Read-Mouse) it
+# hears its own mouse events, and WinForms captures the pointer on the
+# press - a drag that wanders off the strip keeps steering until release.
+#
+# While dragging, the clock and playhead follow the pointer at once, and
+# the film follows a few times a second: a seek per mouse event would
+# queue more of them than a big file can answer, and the picture would
+# trail the pointer by seconds. The release always seeks exactly.
+function Get-BarSecondsAt([int]$x) {
+    $b = $script:barHit
+    $f = [Math]::Max(0.0, [Math]::Min(1.0, ($x - $b.TX0) / [double]$b.TW))
+    return [int][Math]::Round($f * $script:lastLen)
+}
+
+function Test-OnBar([int]$x, [int]$y) {
+    $b = $script:barHit
+    return ($b -and $x -ge $b.Left -and $x -lt $b.Right -and $y -ge $b.Top -and $y -lt $b.Bottom)
+}
+
+function Stop-BarDrag {
+    if (-not $script:dragging) { return }
+    $script:dragging = $false
+    Set-PlayTime $script:dragSec
+    Show-Osd '' $(if ($script:paused) { 600000 } else { 3000 })
+}
+
+$osd.Add_MouseDown({
+    param($sender, $e)
+    if ($e.Button -ne [Windows.Forms.MouseButtons]::Left) { return }
+    if ($script:mp -eq [IntPtr]::Zero -or $script:lastLen -le 0) { return }
+    if (-not (Test-OnBar $e.X $e.Y)) { return }
+    $script:dragging = $true
+    # A resume still waiting to land would yank the film back afterwards.
+    $script:seekTo   = 0
+    $script:dragSec  = Get-BarSecondsAt $e.X
+    Set-PlayTime $script:dragSec
+    $script:dragSeekAt = [Environment]::TickCount
+    Show-Osd '' 600000
+})
+
+$osd.Add_MouseMove({
+    param($sender, $e)
+    if ($script:dragging) {
+        $script:dragSec   = Get-BarSecondsAt $e.X
+        $script:lastTime  = $script:dragSec
+        $script:seekGuard = [Environment]::TickCount + 700
+        if ([Environment]::TickCount - $script:dragSeekAt -ge 250) {
+            Set-PlayTime $script:dragSec
+            $script:dragSeekAt = [Environment]::TickCount
+        }
+        $osd.Invalidate()
+    } else {
+        # A hand over the bar says it can be grabbed.
+        $want = if (Test-OnBar $e.X $e.Y) { [Windows.Forms.Cursors]::Hand } else { [Windows.Forms.Cursors]::Default }
+        if ($osd.Cursor -ne $want) { $osd.Cursor = $want }
+    }
+})
+
+$osd.Add_MouseUp({
+    param($sender, $e)
+    if ($e.Button -eq [Windows.Forms.MouseButtons]::Left) { Stop-BarDrag }
+})
+
+# Capture taken away mid-drag (Alt+Tab, a dialog) ends it where it was.
+$osd.Add_MouseCaptureChanged({ Stop-BarDrag })
 
 # --------------------------------------------------- fullscreen/windowed ---
 # The video's own rectangle, in screen coordinates. Fullscreen the client
@@ -1350,6 +1476,17 @@ function Invoke-Seek([int]$delta) {
     Show-Osd ('{0}{1}s' -f $(if ($delta -gt 0) { '+' } else { '' }), $delta)
 }
 
+# Straight to a spot, for the bar. Same three-seconds-short-of-the-end
+# limit as Invoke-Seek, so a drag to the far end lands on the closing
+# moments instead of ending the film under the pointer.
+function Set-PlayTime([int]$sec) {
+    if ($script:mp -eq [IntPtr]::Zero -or $script:lastLen -le 0) { return }
+    $sec = [Math]::Max(0, [Math]::Min($sec, $script:lastLen - 3))
+    [CLIntVlc.N]::libvlc_media_player_set_time($script:mp, ([long]$sec) * 1000)
+    $script:lastTime  = $sec
+    $script:seekGuard = [Environment]::TickCount + 700
+}
+
 # A pause this long, or one the window was minimized or behind something
 # else during, gets the un-sticking re-seek on resume (see Toggle-Pause).
 # Anything shorter, in front of the screen, is left alone.
@@ -1622,10 +1759,34 @@ $script:lastClick  = -1000000
 $script:dblClickMs = [int][CLIntVlc.N]::GetDoubleClickTime()
 
 function Read-Mouse {
+    $pos     = [Windows.Forms.Cursor]::Position
+    $mine    = [CLIntVlc.N]::GetForegroundWindow() -eq $form.Handle -and (Get-PlayerBounds).Contains($pos)
+    # Over the strip, a click is the bar's (see its own handlers) - two
+    # quick clicks on the bar are two seeks, not a trip to windowed.
+    $overOsd = $osd.Visible -and $osd.Bounds.Contains($pos)
+
+    # Fullscreen hides the pointer, which left the bar unreachable. A
+    # pointer that MOVES over the film comes back and brings the strip with
+    # it, the way every player does; one left still goes away again. Not
+    # while it rests on the strip, or the bar would vanish from under it.
+    if ($null -eq $script:mousePos) { $script:mousePos = $pos }
+    elseif ($pos -ne $script:mousePos) {
+        $script:mousePos = $pos
+        if ($mine) {
+            $script:mouseAt = [Environment]::TickCount
+            if ($script:cursorHidden) { [Windows.Forms.Cursor]::Show(); $script:cursorHidden = $false }
+            # Extend, never shorten: a paused film's strip is meant to stay.
+            $until = [Environment]::TickCount + $script:MOUSE_IDLE_MS
+            if (-not $osd.Visible -or $script:osdUntil -lt $until) { Show-Osd '' $script:MOUSE_IDLE_MS }
+        }
+    }
+    if ($script:isFull -and -not $script:cursorHidden -and -not $script:dragging -and -not $overOsd -and
+        ([Environment]::TickCount - $script:mouseAt) -ge $script:MOUSE_IDLE_MS) {
+        [Windows.Forms.Cursor]::Hide(); $script:cursorHidden = $true
+    }
+
     $down = ([CLIntVlc.N]::GetAsyncKeyState(0x01) -band 0x8000) -ne 0
-    if ($down -and -not $script:lmbPrev -and
-        [CLIntVlc.N]::GetForegroundWindow() -eq $form.Handle -and
-        (Get-PlayerBounds).Contains([Windows.Forms.Cursor]::Position)) {
+    if ($down -and -not $script:lmbPrev -and $mine -and -not $overOsd) {
         $now = [Environment]::TickCount
         if (($now - $script:lastClick) -le $script:dblClickMs) {
             $script:lastClick = -1000000
@@ -1663,7 +1824,7 @@ $timer.Add_Tick({
     $len = [CLIntVlc.N]::libvlc_media_player_get_length($script:mp)
     if ($len -gt 0) { $script:lastLen = [int]($len / 1000) }
     $t = [CLIntVlc.N]::libvlc_media_player_get_time($script:mp)
-    if ($t -ge 0 -and [Environment]::TickCount -ge $script:seekGuard) { $script:lastTime = [int]($t / 1000) }
+    if ($t -ge 0 -and -not $script:dragging -and [Environment]::TickCount -ge $script:seekGuard) { $script:lastTime = [int]($t / 1000) }
 
     # A pause spent minimized or behind another window (fullscreen too, where
     # $away above does not look) is one the resume must un-stick after. See
@@ -1778,7 +1939,11 @@ $timer.Add_Tick({
     }
 
     if ($osd.Visible) {
-        if (-not $script:osdPinned -and $script:osdUntil -and [Environment]::TickCount -gt $script:osdUntil) {
+        # A visible pointer resting on the strip, or dragging the bar, keeps
+        # it up - it must not vanish from under the thing about to click it.
+        $held = $script:dragging -or
+                (-not $script:cursorHidden -and $osd.Bounds.Contains([Windows.Forms.Cursor]::Position))
+        if (-not $script:osdPinned -and -not $held -and $script:osdUntil -and [Environment]::TickCount -gt $script:osdUntil) {
             $script:osdNote = ''
             Hide-Osd
         } else {

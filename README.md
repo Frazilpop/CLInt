@@ -167,6 +167,10 @@ stopped. The menu key works mid-film too: press it to pause and put CLInt
 away, press it again to bring the film back — as does clicking CLInt on
 the taskbar.
 
+With a mouse or touchscreen, move the pointer and the play bar appears:
+click anywhere on it, or drag along it, to jump straight to that point in
+the film. The pointer hides again after a few seconds of stillness.
+
 On a desktop, **F**, **Alt+Enter** or a double-click (or double-tap) on
 the picture drops the film into a resizable window, and the same three
 take it back to fullscreen. While the film is windowed it stands in for
