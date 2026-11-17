@@ -455,6 +455,18 @@ $script:tracksUntil = $null
 # which would snap the clock and the bar back to where they just came from.
 # Our own figure is the right one until the demuxer catches up.
 $script:seekGuard = 0
+# ...and "a few hundred ms" is not a promise: a resume seek into a big file
+# on a slow (USB) drive can take well over a second, and in that gap libvlc
+# reports the pre-seek position - 0 for a resume - so the bar jumped back to
+# the start once the fixed guard ran out. So a seek also names where it is
+# going ($landSec), and libvlc's clock is only believed again once it reports
+# somewhere near there, or $landUntil passes. A resume additionally re-asks
+# ($landRetry) if libvlc is still nowhere near the target, in case the first
+# request was dropped.
+$script:landSec    = -1
+$script:landUntil  = 0
+$script:landRetry  = 0
+$script:landRetryAt = 0
 # What the current pause has been through, for the resume to judge whether
 # the picture needs un-sticking (see Toggle-Pause): the tick count it began
 # at, and whether the window was minimized or lost the foreground at any
@@ -1416,8 +1428,12 @@ if ($openWindowed) {
 function Start-File([string]$path) {
     Stop-Current
     $script:current  = $path
-    $script:lastTime = 0
+    # A resume shows where it is resuming to from the first frame of the
+    # overlay - and a quit before the seek lands records that spot, not 0
+    # (which resume.json reads as "watched to the end").
+    $script:lastTime = [Math]::Max(0, $script:seekTo)
     $script:lastLen  = 0
+    $script:landSec  = -1
     $script:subsPicked = $false
     $script:audioPicked = $false
     $script:pausedAway = $false
@@ -1473,6 +1489,7 @@ function Invoke-Seek([int]$delta) {
     [CLIntVlc.N]::libvlc_media_player_set_time($script:mp, [long]$new)
     $script:lastTime  = [int]($new / 1000)
     $script:seekGuard = [Environment]::TickCount + 700
+    Set-SeekTarget $script:lastTime
     Show-Osd ('{0}{1}s' -f $(if ($delta -gt 0) { '+' } else { '' }), $delta)
 }
 
@@ -1485,6 +1502,27 @@ function Set-PlayTime([int]$sec) {
     [CLIntVlc.N]::libvlc_media_player_set_time($script:mp, ([long]$sec) * 1000)
     $script:lastTime  = $sec
     $script:seekGuard = [Environment]::TickCount + 700
+    Set-SeekTarget $sec
+}
+
+# Note where a seek is headed, so the timer keeps showing that spot until
+# libvlc's own clock gets there (see $landSec). $retries > 0 only for the
+# resume seek. A user seek replaces any landing in progress - including a
+# resume's retries, which must not drag the film back afterwards.
+function Set-SeekTarget([int]$sec, [int]$retries = 0) {
+    $now = [Environment]::TickCount
+    $script:landSec     = $sec
+    $script:landUntil   = $now + 5000
+    $script:landRetry   = $retries
+    $script:landRetryAt = $now + 1500
+}
+
+# Has libvlc's reported position ($t, ms) caught up with the seek? Generous
+# above the target - the film keeps playing while we wait - and a little
+# below, for a demuxer that lands on the keyframe before it.
+function Test-SeekLanded([long]$t) {
+    $s = $t / 1000.0
+    return ($s -ge ($script:landSec - 3)) -and ($s -le ($script:landSec + 8))
 }
 
 # A pause this long, or one the window was minimized or behind something
@@ -1824,7 +1862,23 @@ $timer.Add_Tick({
     $len = [CLIntVlc.N]::libvlc_media_player_get_length($script:mp)
     if ($len -gt 0) { $script:lastLen = [int]($len / 1000) }
     $t = [CLIntVlc.N]::libvlc_media_player_get_time($script:mp)
-    if ($t -ge 0 -and -not $script:dragging -and [Environment]::TickCount -ge $script:seekGuard) { $script:lastTime = [int]($t / 1000) }
+    $now = [Environment]::TickCount
+    if ($script:landSec -ge 0 -and -not $script:dragging) {
+        if ($t -ge 0 -and (Test-SeekLanded $t)) {
+            $script:landSec = -1
+        } elseif ($now -ge $script:landUntil) {
+            # Never got there (the film ended, or the seek was refused) -
+            # libvlc's figure is the true one after all.
+            $script:landSec = -1
+        } elseif ($script:landRetry -gt 0 -and $now -ge $script:landRetryAt -and $st -eq 3) {
+            [CLIntVlc.N]::libvlc_media_player_set_time($script:mp, [long]$script:landSec * 1000)
+            $script:landRetry--
+            $script:landRetryAt = $now + 1500
+            $script:landUntil   = $now + 5000
+            $script:seekGuard   = $now + 700
+        }
+    }
+    if ($t -ge 0 -and -not $script:dragging -and $script:landSec -lt 0 -and $now -ge $script:seekGuard) { $script:lastTime = [int]($t / 1000) }
 
     # A pause spent minimized or behind another window (fullscreen too, where
     # $away above does not look) is one the resume must un-stick after. See
@@ -1841,6 +1895,7 @@ $timer.Add_Tick({
         [CLIntVlc.N]::libvlc_media_player_set_time($script:mp, [long]($script:seekTo * 1000))
         $script:lastTime  = $script:seekTo
         $script:seekGuard = [Environment]::TickCount + 700
+        Set-SeekTarget $script:seekTo 2
         $script:seekTo = 0
         Show-Osd ("Resumed at " + (Format-Time $script:lastTime)) 4000
     }
