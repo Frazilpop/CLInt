@@ -267,6 +267,11 @@ cleared, so the next episode queues under UP NEXT) or just have its resume
 position cleared. A video sitting in UP NEXT can be removed from that
 section, for when it suggests an episode already seen.
 
+Any file or folder in a VIDEOS tab can be **deleted** from the same menu.
+CLInt always asks first, with **No** highlighted. On a drive with a Recycle
+Bin it goes there and can be brought back; on a USB stick, memory card or
+network folder it is deleted for good, and the question says so.
+
 ## HotKey
 
 A global hardware key that opens/hides the CLInt menu from anywhere. Can

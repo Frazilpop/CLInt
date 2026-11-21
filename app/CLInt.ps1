@@ -4550,12 +4550,13 @@ function Show-ItemMenu {
     if ($script:items.Count -eq 0) { return }
     $it = $script:items[$script:selected]
     if (-not $it -or $it.Unselectable) { return }
-    # Rows with nothing to offer - a folder, a settings row - do nothing at
+    # Rows with nothing to offer - '..', a settings row - do nothing at
     # all. A menu that exists only to say "no options here" is worse than
     # the button appearing to be idle on that row.
     $type = $tabs[$script:tab].Type
     if ($type -in 'Steam', 'Shortcuts')                 { Show-GameMenu $it }
     elseif ($type -eq 'Files' -and $it.Type -eq 'File') { Show-VideoMenu $it }
+    elseif ($type -eq 'Files' -and $it.Type -eq 'Dir')  { Show-FolderMenu $it }
 }
 
 # Watch an install record disappear, which is how an uninstall is known to
@@ -4803,6 +4804,109 @@ function Invoke-GameUninstall($g, [string]$name) {
     else       { Show-Notice "$($g.Name) is still installed - the uninstall wasn't finished." }
 }
 
+# Deleting from a Files tab goes through the shell's own file operation, so a
+# file on a drive with a Recycle Bin lands there and can be brought back.
+# Silent, no confirmation and no error dialogs: CLInt asks its own question
+# first, and a Windows dialog over a fullscreen pad-driven menu is a trap.
+# Two struct layouts because SHFILEOPSTRUCT is packed on 32-bit Windows only.
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace CLIntRecycle {
+public static class Bin {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct Op64 { public IntPtr hwnd; public uint wFunc; public string pFrom; public string pTo;
+                  public ushort fFlags; public int fAnyOperationsAborted; public IntPtr hNameMappings;
+                  public string lpszProgressTitle; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 1)]
+    struct Op32 { public IntPtr hwnd; public uint wFunc; public string pFrom; public string pTo;
+                  public ushort fFlags; public int fAnyOperationsAborted; public IntPtr hNameMappings;
+                  public string lpszProgressTitle; }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHFileOperationW")]
+    static extern int Run64(ref Op64 op);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHFileOperationW")]
+    static extern int Run32(ref Op32 op);
+    // FO_DELETE; FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI, + FOF_ALLOWUNDO to recycle.
+    public static int Delete(string path, bool recycle) {
+        ushort flags = 0x0004 | 0x0010 | 0x0400;
+        if (recycle) flags |= 0x0040;
+        string from = path + "\0\0";
+        if (IntPtr.Size == 8) {
+            Op64 op = new Op64(); op.wFunc = 3; op.pFrom = from; op.fFlags = flags;
+            int r = Run64(ref op);
+            return (r == 0 && op.fAnyOperationsAborted != 0) ? -1 : r;
+        } else {
+            Op32 op = new Op32(); op.wFunc = 3; op.pFrom = from; op.fFlags = flags;
+            int r = Run32(ref op);
+            return (r == 0 && op.fAnyOperationsAborted != 0) ? -1 : r;
+        }
+    }
+}
+}
+'@
+} catch {}
+
+# Windows keeps a Recycle Bin on fixed drives only - a USB stick, a card or a
+# network share deletes for good - so the confirmation can say which it is.
+function Test-RecycleDrive([string]$path) {
+    try {
+        $root = [System.IO.Path]::GetPathRoot($path)
+        if (-not $root -or $root.StartsWith('\\')) { return $false }
+        return ((New-Object System.IO.DriveInfo $root).DriveType -eq [System.IO.DriveType]::Fixed)
+    } catch { return $false }
+}
+
+# Y-menu "Delete" on a Files-tab file or folder. Always asks first, with No
+# on top and the cursor on it: unlike quitting, nothing undoes this from
+# inside CLInt, so the muscle-memory press must be the harmless one.
+# Returns $true when something was deleted (the caller's menu then closes -
+# the row it was opened on is gone); $false on No, leaving the caller to
+# redraw since Pick-Option cleared the screen.
+function Remove-FileItem($it) {
+    $path = ([string]$it.Path).TrimEnd('\')
+    $isDir = $it.Type -eq 'Dir'
+    $leaf = [System.IO.Path]::GetFileName($path)
+    $recycle = Test-RecycleDrive $path
+    if ($isDir) {
+        $n = @(Get-ChildItem -LiteralPath $path -File -Recurse -Force -ErrorAction SilentlyContinue).Count
+        $files = if ($n -eq 1) { '1 FILE' } else { "$n FILES" }
+        $title = "DELETE THE FOLDER $leaf AND THE $files IN IT?"
+    } else {
+        # ${} because PS 5.1 reads "$leaf?" as a variable named "leaf?".
+        $title = "DELETE ${leaf}?"
+    }
+    $yes = if ($recycle) { 'Yes - move it to the Recycle Bin' }
+           else          { 'Yes - delete it for good (this drive has no Recycle Bin)' }
+    if ((Pick-Option $title @('No - keep it', $yes)) -ne 1) { return $false }
+
+    $ok = $false
+    try { $ok = ([CLIntRecycle.Bin]::Delete($path, $recycle) -eq 0) } catch {}
+    # The shell's answer is only half the story - believe the disk.
+    if ($ok -and (Test-Path -LiteralPath $path)) { $ok = $false }
+    $t = $script:tabs[$script:tab]
+    $t.Items = @(Get-FileItems $t)
+    $script:items = $t.Items
+    $script:selected = [Math]::Min($script:selected, [Math]::Max(0, $script:items.Count - 1))
+    Snap-Selection
+    Snap-Viewport
+    Draw-All
+    if (-not $ok)      { Show-Notice "Couldn't delete $leaf - is it open in another program?" }
+    elseif ($recycle)  { Show-Notice "$leaf moved to the Recycle Bin." }
+    else               { Show-Notice "$leaf deleted." }
+    return $true
+}
+
+# Y on a folder row: the one thing to do to a folder from here.
+function Show-FolderMenu($it) {
+    while ($true) {
+        $c = Pick-Option ([string]$it.Name) @('Delete folder', 'Return')
+        if ($c -ne 0) { break }
+        if (Remove-FileItem $it) { return }
+    }
+    Draw-All
+}
+
 # Out of UP NEXT, with the cursor following where the video went so the list
 # doesn't appear to reshuffle under a stationary highlight. Only a video at
 # the tab's root is listed below the section, though - most episodes live in
@@ -4874,9 +4978,16 @@ function Show-VideoMenu($v) {
             $pos = if ($ts.Hours -gt 0) { $ts.ToString('h\:mm\:ss') } else { $ts.ToString('m\:ss') }
             $opts += "Reset play position  (stopped at $pos)"; $acts += 'pos'
         }
+        # Last before Return: the furthest row from where the cursor starts.
+        $opts += 'Delete'; $acts += 'delete'
         $opts += 'Return'; $acts += 'done'
         $c = Pick-Option "$([string]$v.Name)  --  played $plays" $opts
         if ($c -lt 0 -or $acts[$c] -eq 'done') { break }
+        # Gone means nothing left to show a menu for; No comes back here.
+        if ($acts[$c] -eq 'delete') {
+            if (Remove-FileItem $v) { return }
+            continue
+        }
         # Straight out rather than round the loop: the row this menu was
         # opened on has just left the section, so there is nothing left to
         # come back to. Remove-UpNextVideo does its own redraw.
