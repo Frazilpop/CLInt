@@ -3482,24 +3482,24 @@ function Draw-GameLine([int]$i) {
         Write-At 1 $y (Pad ("   " + $items[$i].Name) $lineW) $theme.Hint
         return
     }
-    $label = $items[$i].Name
+    $tags = ''
     $type = $tabs[$tab].Type
     if ($type -in 'Steam', 'Shortcuts', 'Local') {
         $tdp = Get-GameTdp $items[$i]
-        if ($items[$i].MaProfile) { $label += "  [MA profile]" }
-        elseif ($tdp)             { $label += "  [$($tdp)W]" }
+        if ($items[$i].MaProfile) { $tags += "  [MA profile]" }
+        elseif ($tdp)             { $tags += "  [$($tdp)W]" }
         # After the wattage: the two read as one power-and-input strip, and
         # a game can carry both.
         if ($script:gyroEnabled) {
             $gm = Get-GameGyro $items[$i]
-            if ($gm) { $label += '  [GYRO]' }
+            if ($gm) { $tags += '  [GYRO]' }
         }
         # Steam's own lifetime playtime, and only for real Steam games -
         # a non-Steam shortcut has none on record, so it gets no tag rather
         # than a number that would mean something different on every row.
         if ($script:playtimeEnabled -and $items[$i].Steam) {
             $mins = [int](Get-SteamPlaytime)[[string]$items[$i].AppId]
-            if ($mins -ge 60) { $label += "  [$([Math]::Floor($mins / 60))h]" }
+            if ($mins -ge 60) { $tags += "  [$([Math]::Floor($mins / 60))h]" }
         }
     } elseif ($type -eq 'Files' -and $items[$i].Type -eq 'File') {
         # A CURRENTLY WATCHING row is the resume position, so it carries the
@@ -3507,10 +3507,21 @@ function Draw-GameLine([int]$i) {
         if ($items[$i].Resume -and ($script:videoHistEnabled -or $items[$i].Watching)) {
             $ts = [TimeSpan]::FromSeconds([double]$items[$i].Resume)
             $pos = if ($ts.Hours -gt 0) { $ts.ToString('h\:mm\:ss') } else { $ts.ToString('m\:ss') }
-            $label += "  [>> $pos]"
+            $tags += "  [>> $pos]"
         }
-        if ($script:videoHistEnabled -and $items[$i].Plays -ge 1) { $label += "  [x$($items[$i].Plays)]" }
+        if ($script:videoHistEnabled -and $items[$i].Plays -ge 1) { $tags += "  [x$($items[$i].Plays)]" }
     }
+    # A long name gives way to its tags, never the other way round: the tags
+    # are cut from the row's end, so a name that filled the row used to take
+    # the wattage with it. An edge row also stops short of the 'more' marker
+    # Draw-ScrollHints stamps over its last cells.
+    $room = $lineW - 7
+    if (($i -eq $offset -and $offset -gt 0) -or
+        ($i -eq $offset + $visible - 1 -and $offset + $visible -lt $items.Count)) { $room -= 5 }
+    $label = [string]$items[$i].Name
+    $nameW = [Math]::Max(8, $room - $tags.Length)
+    if ($label.Length -gt $nameW) { $label = Pad $label $nameW }
+    $label += $tags
     if ($i -eq $selected) {
         Write-At 1 $y (Pad ("  >> " + $label + "  ") $lineW) $theme.SelFg $theme.Accent
     } else {
