@@ -435,6 +435,7 @@ function Get-SteamLastPlayed {
 #     "CollectionId": "<id>" }                   - one Steam collection only
 #   { "Type": "Shortcuts", "Path": "..." }       - .lnk shortcuts in a folder
 #   { "Type": "Files",     "Path": "..." }       - file browser (videos via VLC)
+#   { "Type": "Local" }                          - the Local Games library, where present
 # in display order; a SETTINGS tab is always appended. Optional per-tab
 # fields (both settable in-app): "Name" overrides the auto-derived title,
 # "Icon" picks a mascot from the catalog. A top-level "Theme" selects the
@@ -535,6 +536,90 @@ function Get-ShortcutGames([string]$dir) {
                 Dir   = $null
             }
         })
+}
+
+# Local tabs: another library's installed games, read (never written) from
+# its own data folder. Offered only where that library is on this machine -
+# without it nothing about these tabs appears.
+$localRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'LocalGames'
+function Get-LocalConfig {
+    try {
+        return ([System.IO.File]::ReadAllText((Join-Path $script:localRoot 'config.json')) | ConvertFrom-Json)
+    } catch { return $null }
+}
+# Where the list is, by the library's own rules: a synced one sits in its
+# clone (older clones kept it at the top), an unsynced one beside it.
+function Get-LocalListFile($cfg) {
+    $cands = if ("$($cfg.list_repo)".Trim()) { @('repo\decomps.json', 'repo\list\decomps.json') } else { @('list\decomps.json') }
+    foreach ($c in $cands) {
+        $f = Join-Path $script:localRoot $c
+        if (Test-Path -LiteralPath $f) { return $f }
+    }
+    return $null
+}
+function Test-LocalGames {
+    $cfg = Get-LocalConfig
+    return [bool]($cfg -and (Get-LocalListFile $cfg))
+}
+# Every entry whose exe is really there. The list itself runs to thousands
+# of entries, nearly all of them not installed.
+function Get-LocalGames {
+    $cfg = Get-LocalConfig
+    if (-not $cfg) { return @() }
+    $file = Get-LocalListFile $cfg
+    if (-not $file) { return @() }
+    $raw = [System.IO.File]::ReadAllText($file) | ConvertFrom-Json
+    $entries = if ($raw -is [array]) { $raw } else { $raw.decomps }
+    $played = $null
+    try {
+        $played = ([System.IO.File]::ReadAllText((Join-Path $script:localRoot 'state.json')) | ConvertFrom-Json).played
+    } catch {}
+    $base  = "$($cfg.decomp_dir)" -replace '/', '\'
+    $found = foreach ($e in $entries) {
+        if (-not $e.exe -or -not $e.id) { continue }
+        try {
+            $exe = [Environment]::ExpandEnvironmentVariables([string]$e.exe) -replace '/', '\'
+            $own = [string]$e.folder
+            if (-not $own) { $own = ([string]$e.name -replace '[<>:"/\\|?*]+', '').Trim() }
+            if (-not $own) { $own = 'game' }
+            $folder = if ($base) { [System.IO.Path]::Combine($base, $own) } else { '' }
+            # An exe with a full path of its own installs outside the folder.
+            $rooted = [System.IO.Path]::IsPathRooted($exe)
+            if (-not $rooted) {
+                if (-not $folder) { continue }
+                $exe = [System.IO.Path]::Combine($folder, $exe)
+            }
+            if (-not [System.IO.File]::Exists($exe)) { continue }
+            [pscustomobject]@{
+                Name   = [string]$e.name
+                AppId  = "localgames:$($e.id)"   # key for the per-game stores
+                Exe    = $exe
+                Args   = @(@($e.args) | Where-Object { $_ } | ForEach-Object { ([string]$_).Replace('{folder}', $folder) })
+                Dir    = $null
+                # Where the game's processes run from (see Test-GameRunning).
+                Root   = $(if ($rooted) { Split-Path $exe -Parent } else { $folder })
+                # When that library last started it, the counterpart of
+                # Steam's LastPlayed (see Get-RecentStamp).
+                Played = $(if ($played) { [string]$played.([string]$e.id) } else { '' })
+            }
+        } catch {}
+    }
+    return @($found | Sort-Object Name)
+}
+# Started with its own folder as the working folder - games look for their
+# data beside themselves. ProcessStartInfo rather than Start-Process: that
+# one reads [brackets] in a folder name as a wildcard.
+function Start-LocalGame($g) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName         = $g.Exe
+    $psi.WorkingDirectory = Split-Path $g.Exe -Parent
+    $psi.UseShellExecute  = $true
+    $psi.Arguments        = (@($g.Args | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' ')
+    [System.Diagnostics.Process]::Start($psi) | Out-Null
+}
+$localGames = @()
+if (@($settings['Tabs'] | Where-Object { $_.Type -eq 'Local' }).Count -gt 0) {
+    try { $localGames = @(Get-LocalGames) } catch {}
 }
 
 # ---------------------------------------------------------------- TDP ---
@@ -640,6 +725,7 @@ function Add-MaProfileTags($list) {
     }
 }
 Add-MaProfileTags $games
+Add-MaProfileTags $localGames
 
 # --------------------------------------------------------------- GYRO ---
 # Per-game gyro - Motion Assistant's motion-to-mouse/stick simulation -
@@ -2039,7 +2125,7 @@ $mascots = [ordered]@{
     '  ''-----'''
     )
 }
-$typeMascot   = @{ Steam = 'rocket'; Shortcuts = 'handheld'; Files = 'vhs'; Settings = 'robot' }
+$typeMascot   = @{ Steam = 'rocket'; Shortcuts = 'handheld'; Files = 'vhs'; Local = 'ghost'; Settings = 'robot' }
 $extraMascots = @('alien', 'ufo', 'cat', 'ghost', 'slime', 'planet')
 
 # Color themes: every drawing call reads $theme, so switching is instant.
@@ -2376,7 +2462,7 @@ function Record-Play($game) {
 # down in the section the moment the list was rebuilt. A tombstone hides
 # every stamp up to the moment it was written, so a later play always
 # brings the game back, however it was started.
-$RECENT_CLEARED_KEY = '::cleared'   # not a Steam appid, not a local:<name>
+$RECENT_CLEARED_KEY = '::cleared'   # not a Steam appid, local:<name> or localgames:<id>
 function Get-RecentStamp($game) {
     $best = $null
     $e = $script:recentMap[[string]$game.AppId]
@@ -2389,6 +2475,12 @@ function Get-RecentStamp($game) {
                 if (-not $best -or $s -gt $best) { $best = $s }
             } catch {}
         }
+    }
+    if ($game.Played) {   # a Local tab's row: its own library's record of the same
+        try {
+            $s = [DateTimeOffset]::Parse($game.Played, [Globalization.CultureInfo]::InvariantCulture).LocalDateTime
+            if (-not $best -or $s -gt $best) { $best = $s }
+        } catch {}
     }
     if ($null -eq $best) { return $null }
     foreach ($h in @($e.Hidden, $script:recentMap[$script:RECENT_CLEARED_KEY].Hidden)) {
@@ -3015,6 +3107,7 @@ function New-TabState($cfg) {
             'Steam'     { if ($cfg.Collection) { ([string]$cfg.Collection).ToUpper() } else { 'STEAM GAMES' } }
             'Shortcuts' { if ($cfg.Path) { (Split-Path $cfg.Path -Leaf).ToUpper() } else { 'SHORTCUTS' } }
             'Files'     { if ($cfg.Path) { (Split-Path $cfg.Path -Leaf).ToUpper() } else { 'FILES' } }
+            'Local'     { 'LOCAL GAMES' }
             'Settings'  { 'SETTINGS' }
         }
     }
@@ -3044,6 +3137,7 @@ function New-TabState($cfg) {
             $t.Stack = New-Object System.Collections.Stack   # (dir, sel, off) per level
             $t.Items = @(Get-FileItems $t)
         }
+        'Local'     { $t.Items = @(Sort-Games $localGames) }
         'Settings'  { $t.Items = @() }   # built fresh by Get-TabItems
     }
     return $t
@@ -3158,6 +3252,7 @@ function Get-SettingsItems {
             'Steam'     { if ($cfg.Collection) { "Steam collection: $($cfg.Collection)" } else { 'Steam library' } }
             'Shortcuts' { "shortcuts in $($cfg.Path)" }
             'Files'     { "files in $($cfg.Path)" }
+            'Local'     { 'Local Games library' }
         }
         $list += [pscustomobject]@{ Key = 'Tab'; Index = $i
                                     Name = ("Tab $($i + 1): $($tabs[$i].Name)".PadRight(30) + $desc) }
@@ -3380,7 +3475,7 @@ function Draw-GameLine([int]$i) {
     }
     $label = $items[$i].Name
     $type = $tabs[$tab].Type
-    if ($type -in 'Steam', 'Shortcuts') {
+    if ($type -in 'Steam', 'Shortcuts', 'Local') {
         $tdp = Get-GameTdp $items[$i]
         if ($items[$i].MaProfile) { $label += "  [MA profile]" }
         elseif ($tdp)             { $label += "  [$($tdp)W]" }
@@ -3504,12 +3599,13 @@ function Draw-All {
     $count = switch ($cur.Type) {
         'Steam'     { "$nReal Steam games installed" }
         'Shortcuts' { "$nReal shortcuts" }
+        'Local'     { "$nReal games installed" }
         'Files'     { Pad "$($cur.Dir)  ($nReal items)" ($W - 16) }
         'Settings'  { 'settings are saved automatically' }
     }
     Write-At 15 1 $count $theme.Info
     $help = if ($cur.Type -eq 'Settings') { Hint '[ {Move}    {Tab}    {A}: change    {B}: quit ]' }
-            elseif ($tdpEnabled -and $cur.Type -in 'Steam', 'Shortcuts') { Hint '[ {Move}    {A}: launch    {RB}: TDP    {Y}: options    {B}: quit ]' }
+            elseif ($tdpEnabled -and $cur.Type -in 'Steam', 'Shortcuts', 'Local') { Hint '[ {Move}    {A}: launch    {RB}: TDP    {Y}: options    {B}: quit ]' }
             else { Hint '[ {Move}    {Tab}    {A}: launch    {Y}: options    {B}: quit ]' }
     # Clipped to the line: unpadded it WRAPS on a narrow window, and the
     # wrapped tail lands on the first list row.
@@ -4554,7 +4650,7 @@ function Show-ItemMenu {
     # all. A menu that exists only to say "no options here" is worse than
     # the button appearing to be idle on that row.
     $type = $tabs[$script:tab].Type
-    if ($type -in 'Steam', 'Shortcuts')                 { Show-GameMenu $it }
+    if ($type -in 'Steam', 'Shortcuts', 'Local')                 { Show-GameMenu $it }
     elseif ($type -eq 'Files' -and $it.Type -eq 'File') { Show-VideoMenu $it }
     elseif ($type -eq 'Files' -and $it.Type -eq 'Dir')  { Show-FolderMenu $it }
 }
@@ -4729,7 +4825,7 @@ function Step-GameGyroTrigger($g) {
 function Remove-RecentGame($g) {
     Remove-RecentEntry $g
     foreach ($gt in $script:tabs) {
-        if ($gt.Type -in 'Steam', 'Shortcuts') { $gt.Items = @(Sort-Games $gt.Items) }
+        if ($gt.Type -in 'Steam', 'Shortcuts', 'Local') { $gt.Items = @(Sort-Games $gt.Items) }
     }
     $script:items = @(Get-TabItems $script:tab)
     $i = [array]::IndexOf($script:items, $g)
@@ -5026,8 +5122,8 @@ function Show-VideoMenu($v) {
 function Edit-TabConfig([int]$i) {
     $cfg = $settings['Tabs'][$i]
     $opts = @()
-    if ($cfg.Type -eq 'Steam') { $opts += 'Change collection' }
-    else                       { $opts += 'Change folder' }
+    if ($cfg.Type -eq 'Steam')     { $opts += 'Change collection' }
+    elseif ($cfg.Type -ne 'Local') { $opts += 'Change folder' }
     $opts += @('Rename tab', 'Change icon', 'Move left', 'Move right', 'Remove tab', 'Cancel')
     $choice = Pick-Option "TAB $($i + 1): $($tabs[$i].Name)" $opts
     if ($choice -lt 0) { return }
@@ -5089,11 +5185,13 @@ function Add-TabConfig {
         $script:pendingNotice = "Tab limit reached ($MAX_TABS) - remove a tab first"
         return
     }
-    $choice = Pick-Option 'ADD A TAB' @(
+    $opts = @(
         'Steam games      - Steam library, incl. non-Steam shortcuts',
         'Shortcuts folder - .lnk shortcuts launched as games/apps',
-        'Files folder     - browse and play videos, open any file',
-        'Cancel')
+        'Files folder     - browse and play videos, open any file')
+    $hasLocal = Test-LocalGames   # only offered where there is one
+    if ($hasLocal) { $opts += 'Local games      - the Local Games library' }
+    $choice = Pick-Option 'ADD A TAB' ($opts + @('Cancel'))
     switch ($choice) {
         0 {
             if ($games.Count -eq 0) {
@@ -5125,6 +5223,14 @@ function Add-TabConfig {
         2 {
             $p = Pick-Folder 'folder to browse' ([Environment]::GetFolderPath('MyVideos'))
             if ($p) { $settings['Tabs'] += @{ Type = 'Files'; Path = $p }; Apply-TabConfig }
+        }
+        3 {
+            if ($hasLocal) {   # otherwise this is Cancel
+                try { $script:localGames = @(Get-LocalGames) } catch { $script:localGames = @() }
+                Add-MaProfileTags $localGames
+                $settings['Tabs'] += @{ Type = 'Local' }
+                Apply-TabConfig
+            }
         }
     }
 }
@@ -5232,17 +5338,38 @@ function Test-LaunchCancelled {
 # from the loop bodies can ever masquerade as a result.
 $script:launchResult = 'Started'
 
+# Whether an exe-tracked game is still going. Its own exe's name answers for
+# most; a game that names its folder (Root) also counts anything else
+# running from in there, because what was launched may only be a launcher
+# that starts the real game and leaves. Looking inside every process is slow
+# (a quarter of a second), so it only happens once the name has gone, and
+# what it finds is kept and simply asked whether it has exited.
+$script:rootProc = $null
+function Test-GameRunning($game, [string]$proc) {
+    if (Get-Process -Name $proc -ErrorAction SilentlyContinue) { return $true }
+    if (-not $game.Root) { return $false }
+    try { if ($script:rootProc -and -not $script:rootProc.HasExited) { return $true } } catch {}
+    $under = ([string]$game.Root).TrimEnd('\') + '\'
+    # (a crash reporter can outlive the game it was watching)
+    $script:rootProc = Get-Process | Where-Object {
+        $_.Path -and $_.ProcessName -notmatch 'crash' -and
+        $_.Path.StartsWith($under, [StringComparison]::OrdinalIgnoreCase)
+    } | Select-Object -First 1
+    return [bool]$script:rootProc
+}
+
 function Wait-ForGameExit($game, [int]$holdTdpW = 0, [int]$startTimeoutS = 90, [scriptblock]$landing = $null) {
     $script:launchResult = 'Started'
     if ($game.Exe) {
         # Non-Steam shortcut: Steam doesn't track these in the registry,
         # so watch the exe's process instead.
         $proc = [System.IO.Path]::GetFileNameWithoutExtension($game.Exe)
+        $script:rootProc = $null
         $deadline = [DateTime]::Now.AddSeconds($startTimeoutS)
         $hintAt   = [DateTime]::Now.AddSeconds(10)
         $started  = $false
         while ([DateTime]::Now -lt $deadline) {
-            if (Get-Process -Name $proc -ErrorAction SilentlyContinue) { $started = $true; break }
+            if (Test-GameRunning $game $proc) { $started = $true; break }
             if (Test-LaunchCancelled) { $script:launchResult = 'Cancelled'; return }
             if ($hintAt -and [DateTime]::Now -ge $hintAt) {
                 # a healthy launch never lingers this long, so only now is
@@ -5262,7 +5389,7 @@ function Wait-ForGameExit($game, [int]$holdTdpW = 0, [int]$startTimeoutS = 90, [
         $lastLandMin  = -1
         $gameHadFocus = $false
         $steppedAside = $false
-        while (Get-Process -Name $proc -ErrorAction SilentlyContinue) {
+        while (Test-GameRunning $game $proc) {
             $now = [DateTime]::Now
             if ($now -lt $holdUntil) {
                 if ($holdTdpW -and $now -ge $nextTdp) { Assert-Tdp $holdTdpW; $nextTdp = $now.AddSeconds(2) }
@@ -6070,11 +6197,18 @@ try {
                     Write-Host "   Steam is starting in the background. Hang on a second..." -ForegroundColor $theme.Notice
                 }
                 $t0 = [DateTime]::Now
-                if ($cur.Type -eq 'Shortcuts') { Start-Process $g.Path }   # run the .lnk itself
-                else                           { Start-SteamGame $g.LaunchId }
                 $script:landingPainted = $false
                 $script:launchResult   = 'Started'   # opened windows have no start to fail
-                if ($opening) {
+                if ($cur.Type -eq 'Shortcuts') { Start-Process $g.Path }   # run the .lnk itself
+                elseif ($cur.Type -eq 'Local') {
+                    # An exe that won't start (gone since the list was read, a
+                    # declined prompt) still goes through the reverts below.
+                    try { Start-LocalGame $g } catch { $script:launchResult = 'TimedOut' }
+                }
+                else { Start-SteamGame $g.LaunchId }
+                if ($script:launchResult -ne 'Started') {
+                    # nothing to wait for
+                } elseif ($opening) {
                     # No process to watch: follow the window it opened, and
                     # return the moment it closes or the user comes back to us.
                     Wait-ForOpenedWindow
@@ -6114,7 +6248,7 @@ try {
                     Record-Play $g
                     # bubble the just-played game to the top of every game tab
                     foreach ($gt in $tabs) {
-                        if ($gt.Type -in 'Steam', 'Shortcuts') { $gt.Items = @(Sort-Games $gt.Items) }
+                        if ($gt.Type -in 'Steam', 'Shortcuts', 'Local') { $gt.Items = @(Sort-Games $gt.Items) }
                     }
                     $script:items    = $cur.Items
                     $script:selected = [Math]::Max(0, [array]::IndexOf($cur.Items, $g))
@@ -6133,11 +6267,12 @@ try {
                 # A cancelled launch needs no announcement - the user did it.
                 # A silent timeout would look like CLInt shrugged for no reason.
                 if ($script:launchResult -eq 'TimedOut') {
-                    Show-Notice 'The game never started - Steam or its launcher may be showing an error.'
+                    Show-Notice $(if ($cur.Type -eq 'Local') { 'The game never started - it may have moved, or closed straight away.' }
+                                  else { 'The game never started - Steam or its launcher may be showing an error.' })
                 }
             }
             'F5'        {   # RB on the gamepad (read natively via XInput)
-                if ($tdpEnabled -and $cur.Type -in 'Steam', 'Shortcuts' -and $items.Count -gt 0) {
+                if ($tdpEnabled -and $cur.Type -in 'Steam', 'Shortcuts', 'Local' -and $items.Count -gt 0) {
                     $g = $items[$selected]
                     if ($g.Unselectable) { break }   # section row: no TDP to cycle
                     if ($g.MaProfile) {
