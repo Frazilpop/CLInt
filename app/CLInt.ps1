@@ -561,15 +561,27 @@ function Test-LocalGames {
     $cfg = Get-LocalConfig
     return [bool]($cfg -and (Get-LocalListFile $cfg))
 }
-# Every entry whose exe is really there. The list itself runs to thousands
-# of entries, nearly all of them not installed.
-function Get-LocalGames {
-    $cfg = Get-LocalConfig
+function Get-LocalEntries($cfg) {
     if (-not $cfg) { return @() }
     $file = Get-LocalListFile $cfg
     if (-not $file) { return @() }
     $raw = [System.IO.File]::ReadAllText($file) | ConvertFrom-Json
-    $entries = if ($raw -is [array]) { $raw } else { $raw.decomps }
+    if ($raw -is [array]) { return $raw } else { return $raw.decomps }
+}
+# An entry's own folder inside the library's, '' when there is no telling.
+function Get-LocalFolder([string]$base, $e) {
+    if (-not $base) { return '' }
+    $own = [string]$e.folder
+    if (-not $own) { $own = ([string]$e.name -replace '[<>:"/\\|?*]+', '').Trim() }
+    if (-not $own) { $own = 'game' }
+    return [System.IO.Path]::Combine($base, $own)
+}
+# Every entry whose exe is really there. The list itself runs to thousands
+# of entries, nearly all of them not installed.
+function Get-LocalGames {
+    $cfg = Get-LocalConfig
+    $entries = @(Get-LocalEntries $cfg)
+    if ($entries.Count -eq 0) { return @() }
     $played = $null
     try {
         $played = ([System.IO.File]::ReadAllText((Join-Path $script:localRoot 'state.json')) | ConvertFrom-Json).played
@@ -579,10 +591,7 @@ function Get-LocalGames {
         if (-not $e.exe -or -not $e.id) { continue }
         try {
             $exe = [Environment]::ExpandEnvironmentVariables([string]$e.exe) -replace '/', '\'
-            $own = [string]$e.folder
-            if (-not $own) { $own = ([string]$e.name -replace '[<>:"/\\|?*]+', '').Trim() }
-            if (-not $own) { $own = 'game' }
-            $folder = if ($base) { [System.IO.Path]::Combine($base, $own) } else { '' }
+            $folder = Get-LocalFolder $base $e
             # An exe with a full path of its own installs outside the folder.
             $rooted = [System.IO.Path]::IsPathRooted($exe)
             if (-not $rooted) {
@@ -4172,7 +4181,8 @@ function Pick-Folder([string]$label, [string]$start) {
 }
 
 # Small modal list of choices; returns the chosen index, or -1 on cancel.
-function Pick-Option([string]$title, [string[]]$options, [int]$initial = 0) {
+# $notes are plain lines under the choices, for a question that needs them.
+function Pick-Option([string]$title, [string[]]$options, [int]$initial = 0, [string[]]$notes = @()) {
     $script:inModal = $true
     # Clamped, not trusted: a caller re-opening after a row it removed can
     # hand in an index past the end of the shorter list.
@@ -4185,6 +4195,9 @@ function Pick-Option([string]$title, [string[]]$options, [int]$initial = 0) {
     while ($true) {
         Write-At 2 0 (Pad $title ($W - 4)) $theme.Accent
         Write-At 2 2 (Hint '[ {Move}    {A}: choose    {B}: cancel ]') $theme.Hint
+        for ($i = 0; $i -lt $notes.Count -and (5 + $options.Count + $i) -lt ($H - 1); $i++) {
+            Write-At 6 (5 + $options.Count + $i) (Pad $notes[$i] ($W - 8)) $theme.Hint
+        }
         for ($i = 0; $i -lt $options.Count; $i++) {
             if ($i -eq $sel) { Write-At 1 (4 + $i) (Pad ('  >> ' + $options[$i] + '  ') ($W - 3)) $theme.SelFg $theme.Accent }
             else             { Write-At 1 (4 + $i) (Pad ('     ' + $options[$i] + '  ') ($W - 3)) $theme.Text }
@@ -4737,10 +4750,10 @@ function Show-GameMenu($g) {
                 $opts += 'Gyro: off'; $acts += 'gyroon'
             }
         }
-        # Uninstalling is Steam's business: a non-Steam shortcut is just a
-        # path Steam was told about, so there is nothing to remove and
-        # nothing to say about it.
-        if ($g.Steam) { $opts += 'Uninstall this game'; $acts += 'uninstall' }
+        # Steam uninstalls its own games, a Local tab's are ours to remove. A
+        # non-Steam shortcut is just a path Steam was told about, so there is
+        # nothing to remove and nothing to say about it.
+        if ($g.Steam -or "$($g.AppId)" -like 'localgames:*') { $opts += 'Uninstall this game'; $acts += 'uninstall' }
         if ($opts.Count -eq 0) { return }
         $name = "$([string]$g.Name)".ToUpper()
         $c = Pick-Option $name ($opts + @('Return')) $sel
@@ -4778,7 +4791,10 @@ function Show-GameMenu($g) {
             'gyrostick' { Set-GameGyroPref $g $script:GYRO_STICK }
             'gyrowhen'  { $saidTrigger = ((Step-GameGyroTrigger $g) -ne $script:GYRO_TRIG_NONE) }
             'gyrooff'   { Set-GameGyroPref $g $null }
-            'uninstall' { Invoke-GameUninstall $g $name; return }
+            'uninstall' {
+                if ($g.Steam) { Invoke-GameUninstall $g $name } else { Invoke-LocalUninstall $g $name }
+                return
+            }
         }
         if ($acts[$c] -like 'gyro*') { $touchedGyro = $true }
         # A TDP or gyro row was picked: come back around with the cursor held
@@ -4923,6 +4939,20 @@ public static class Bin {
     static extern int Run64(ref Op64 op);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHFileOperationW")]
     static extern int Run32(ref Op32 op);
+    // What a folder (or file) takes up, links not followed.
+    public static long Size(string path) {
+        long total = 0;
+        try {
+            if (System.IO.File.Exists(path)) return new System.IO.FileInfo(path).Length;
+            foreach (System.IO.FileSystemInfo f in new System.IO.DirectoryInfo(path).EnumerateFileSystemInfos()) {
+                try {
+                    if ((f.Attributes & System.IO.FileAttributes.Directory) == 0) total += ((System.IO.FileInfo)f).Length;
+                    else if ((f.Attributes & System.IO.FileAttributes.ReparsePoint) == 0) total += Size(f.FullName);
+                } catch { }
+            }
+        } catch { }
+        return total;
+    }
     // FO_DELETE; FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI, + FOF_ALLOWUNDO to recycle.
     public static int Delete(string path, bool recycle) {
         ushort flags = 0x0004 | 0x0010 | 0x0400;
@@ -4991,6 +5021,508 @@ function Remove-FileItem($it) {
     elseif ($recycle)  { Show-Notice "$leaf moved to the Recycle Bin." }
     else               { Show-Notice "$leaf deleted." }
     return $true
+}
+
+# ------------------------------------------------ Local tab uninstall ---
+# What goes outright is the game's own folder and the shortcuts into it - or,
+# for one with an installer, whatever its own uninstaller takes. What it may
+# keep elsewhere (saves, settings, game data, build files, registry keys) is
+# mostly found by name, so it is only ever offered, item by item, afterwards.
+# The library's own files are read and never written: it looks at the disk.
+
+function Test-Within([string]$path, [string]$dir) {
+    if (-not $path -or -not $dir) { return $false }
+    try {
+        $p = [System.IO.Path]::GetFullPath($path).TrimEnd('\') + '\'
+        $d = [System.IO.Path]::GetFullPath($dir).TrimEnd('\') + '\'
+        return $p.StartsWith($d, [StringComparison]::OrdinalIgnoreCase)
+    } catch { return $false }
+}
+
+function Get-PlainName([string]$text) {
+    return (($text.ToLowerInvariant() -replace '&', 'and') -replace '[^a-z0-9]', '')
+}
+
+function Format-Bytes([long]$n) {
+    if ($n -ge 1GB) { return ('{0:0.0} GB' -f ($n / 1GB)) }
+    if ($n -ge 1MB) { return ('{0:0.0} MB' -f ($n / 1MB)) }
+    return ('{0:0} KB' -f [Math]::Ceiling($n / 1KB))
+}
+
+# The folders Windows has no SpecialFolder name for here.
+function Get-ShellFolder([string]$value, [string]$fallback) {
+    $p = $null
+    try {
+        $p = [Microsoft.Win32.Registry]::GetValue(
+            'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders', $value, $null)
+    } catch {}
+    if (-not $p) { $p = Join-Path $env:USERPROFILE $fallback }
+    return [Environment]::ExpandEnvironmentVariables([string]$p)
+}
+
+# Where games put saves and settings.
+function Get-SaveRoots {
+    $roots = @(
+        [Environment]::GetFolderPath('MyDocuments'),
+        (Get-ShellFolder '{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}' 'Saved Games'),
+        [Environment]::GetFolderPath('ApplicationData'),
+        [Environment]::GetFolderPath('LocalApplicationData'),
+        (Join-Path $env:USERPROFILE 'AppData\LocalLow'))
+    return @($roots | Where-Object { $_ -and [System.IO.Directory]::Exists($_) } | Select-Object -Unique)
+}
+
+# Why a folder must not be deleted whole, '' when it may. It has to be one
+# game's alone: not a drive, a system or profile folder, one that holds many
+# games, or one something else in $keep lives in.
+function Get-FolderProblem([string]$dir, [string[]]$keep) {
+    $info = New-Object System.IO.DirectoryInfo $dir
+    if (-not $info.Exists) { return 'is not there any more' }
+    if (-not $info.Parent) { return 'is a whole drive' }
+    if ($info.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return 'is a link to somewhere else' }
+    if ($info.Name -in 'Games', 'Program Files', 'Program Files (x86)', 'Programs', 'Portable', 'Emulators', 'Game Data',
+                       'common', 'steamapps', 'bin', 'Win64', 'x64', 'game', 'launcher', 'release', 'build') {
+        return 'may hold more than this game'
+    }
+    $guard = @($env:USERPROFILE, $env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432,
+               $env:ProgramData, $script:localRoot, $script:rootDir,
+               [Environment]::GetFolderPath('Desktop'), (Join-Path $env:USERPROFILE 'Downloads'))
+    $guard += @(Get-SaveRoots)
+    foreach ($p in ($guard + $keep)) {
+        if ($p -and (Test-Within $p $dir)) { return "also holds $p" }
+    }
+    return ''
+}
+
+# Windows' installed-programs records that point into a folder.
+function Get-ProgramsEntries([string]$dir) {
+    foreach ($r in @(@('CurrentUser', ''), @('LocalMachine', ''), @('LocalMachine', 'WOW6432Node\'))) {
+        try {
+            $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey($r[0], 'Registry64')
+            $path = "Software\$($r[1])Microsoft\Windows\CurrentVersion\Uninstall"
+            $root = $hive.OpenSubKey($path)
+            if (-not $root) { continue }
+            foreach ($n in $root.GetSubKeyNames()) {
+                $k = $root.OpenSubKey($n)
+                if (-not $k) { continue }
+                $loc = ([string]$k.GetValue('InstallLocation')).Trim().Trim('"')
+                $hit = ($loc -and (Test-Within $loc $dir) -and (Test-Within $dir $loc))
+                foreach ($v in 'UninstallString', 'QuietUninstallString', 'DisplayIcon') {
+                    if (-not $hit -and ([string]$k.GetValue($v)) -match '^\s*"?([A-Za-z]:\\[^"]+?\.(exe|ico|dll))') {
+                        $hit = (Test-Within $Matches[1] $dir)
+                    }
+                }
+                if ($hit) {
+                    [pscustomobject]@{
+                        Name  = [string]$k.GetValue('DisplayName')
+                        Key   = $n
+                        Path  = "HKCU\$path\$n"          # only meaningful when User
+                        User  = ($r[0] -eq 'CurrentUser')
+                        Quiet = [string]$k.GetValue('QuietUninstallString')
+                        Full  = [string]$k.GetValue('UninstallString')
+                    }
+                }
+            }
+        } catch {}
+    }
+}
+
+# Shortcuts into a folder, wherever shortcuts to games get put.
+function Get-ShortcutsInto([string[]]$dirs, $cfg) {
+    $places = @(, @(([string]$cfg.games_dir -replace '/', '\'), $false))
+    foreach ($t in $settings['Tabs']) { if ($t.Type -eq 'Shortcuts') { $places += , @([string]$t.Path, $false) } }
+    $places += , @([Environment]::GetFolderPath('Desktop'), $false)
+    $places += , @([Environment]::GetFolderPath('CommonDesktopDirectory'), $false)
+    $places += , @([Environment]::GetFolderPath('Programs'), $true)
+    $places += , @([Environment]::GetFolderPath('CommonPrograms'), $true)
+    $wsh = New-Object -ComObject WScript.Shell
+    $seen = @{}
+    foreach ($pl in $places) {
+        if (-not $pl[0] -or -not [System.IO.Directory]::Exists($pl[0])) { continue }
+        $deep = [bool]$pl[1]
+        $links = @(Get-ChildItem -LiteralPath $pl[0] -Filter '*.lnk' -Recurse:$deep -ErrorAction SilentlyContinue)
+        foreach ($f in $links) {
+            if ($seen[$f.FullName]) { continue }
+            $seen[$f.FullName] = $true
+            $target = ''
+            try { $target = [string]$wsh.CreateShortcut($f.FullName).TargetPath } catch {}
+            if ($target -and @($dirs | Where-Object { Test-Within $target $_ }).Count) { $f.FullName }
+        }
+    }
+}
+
+# The original game's files an entry was given, in the library's Game Data
+# folder: the ones its own index names, and - for what was put there by hand -
+# anything titled as the entry's game is, or after a serial its need names.
+function Get-LocalData($e, [string]$base, $index) {
+    $store = Join-Path $base 'Game Data'
+    $out = @{}
+    $titles = @{}
+    $marks = ''
+    $plats = @([string]$e.platform)
+    if ($e.game) { $titles[(Get-PlainName ([string]$e.game))] = $true }
+    foreach ($need in @($e.data)) {
+        if (-not $need -or -not $need.label) { continue }
+        $plat = if ($need.platform) { [string]$need.platform } else { [string]$e.platform }
+        $plats += $plat
+        $label = [string]$need.label
+        $marks += " $label"
+        $titles[(Get-PlainName (($label -split ' \(')[0]))] = $true
+        $rec = if ($index) { $index.PSObject.Properties["$plat|$label"] } else { $null }
+        if ($rec -and $rec.Value.path) {
+            $p = [System.IO.Path]::GetFullPath((Join-Path $store ([string]$rec.Value.path)))
+            # an index can say anything: only ever something inside the store
+            if ((Test-Within $p $store) -and -not (Test-Within $store $p) -and (Test-Path -LiteralPath $p)) { $out[$p] = $true }
+        }
+    }
+    $titles.Remove('')
+    $dirs = @($store)
+    foreach ($pl in @($plats | Select-Object -Unique)) { if ($pl) { $dirs += (Join-Path $store $pl) } }
+    foreach ($dir in $dirs) {
+        foreach ($f in (@(Get-DirEntries $dir) + @(Get-DirEntries $dir -Dirs))) {
+            if ($f.Name -in $plats) { continue }   # a whole console's folder
+            $title = Get-PlainName ((($f.Name -replace '\.[A-Za-z0-9]{2,4}$', '') -split ' \(')[0])
+            $named = $title.Length -ge 4 -and $titles.ContainsKey($title)
+            $serial = $f.Name -match '^[A-Z]{4}\d{5}$' -and $marks -match "\b$($f.Name)\b"
+            if ($named -or $serial) { $out[$f.FullName] = $true }
+        }
+    }
+    return @($out.Keys | Sort-Object)
+}
+
+# What a game may have called its folders and keys.
+function Get-LocalNames($e) {
+    $name = [string]$e.name
+    $leaf = if ($e.exe) { [System.IO.Path]::GetFileNameWithoutExtension(([string]$e.exe -replace '/', '\')) } else { '' }
+    foreach ($n in @($name, ($name -replace '\s*\([^)]*\)\s*$', ''), [string]$e.folder,
+                     (([string]$e.repo) -split '/')[-1], ($leaf -replace '-Win64(-Shipping)?$', ''))) {
+        $n = Get-PlainName $n
+        # too short or too common to be this game's and nothing else's
+        if ($n.Length -ge 4 -and $n -notin 'steam', 'games', 'mygames', 'savedgames', 'microsoft', 'windows', 'nvidia',
+            'intel', 'temp', 'cache', 'programs', 'packages', 'unity', 'unreal', 'unrealengine', 'epic', 'epicgames',
+            'launcher', 'game', 'data', 'save', 'saves', 'config', 'settings', 'common', 'documents', 'local', 'roaming',
+            'default', 'win64', 'win32', 'release', 'build', 'start', 'play', 'setup', 'installer', 'update', 'updater',
+            'main', 'client', 'clint', 'localgames', 'crashreporter') { $n }
+    }
+}
+
+# Everything there is to know before asking. $null when the entry has gone
+# from the list.
+function Get-LocalPlan($g) {
+    $cfg = Get-LocalConfig
+    $entries = @(Get-LocalEntries $cfg)
+    $id = ([string]$g.AppId).Substring('localgames:'.Length)
+    $base = "$($cfg.decomp_dir)" -replace '/', '\'
+    $others = @()      # entries that are on the disk too...
+    $keep = @()        # ...and where
+    $e = @($entries | Where-Object { [string]$_.id -eq $id })[0]
+    if (-not $e -or -not $base) { return $null }
+    $folder = Get-LocalFolder $base $e
+    foreach ($x in $entries) {
+        if ([string]$x.id -eq $id) { continue }
+        try {
+            $f = Get-LocalFolder $base $x
+            $here = $f -and [System.IO.Directory]::Exists($f)
+            # The list can have a game twice, both meaning this one folder:
+            # that is this install again, unless it runs something else there.
+            if ($here -and $f -eq $folder) {
+                $own = if ($x.exe) { [System.IO.Path]::Combine($f, ([string]$x.exe -replace '/', '\')) } else { $g.Exe }
+                if ($own -eq $g.Exe -or -not [System.IO.File]::Exists($own)) { continue }
+            }
+            if ($here) { $keep += $f }
+            $exe = if ($x.exe) { [Environment]::ExpandEnvironmentVariables([string]$x.exe) -replace '/', '\' } else { '' }
+            if ($exe -and [System.IO.Path]::IsPathRooted($exe) -and [System.IO.File]::Exists($exe)) { $keep += $exe; $here = $true }
+            if ($here) { $others += $x }
+        } catch {}
+    }
+    if ($cfg.games_dir) { $keep += ([string]$cfg.games_dir -replace '/', '\') }
+    # the exe of every other game CLInt lists
+    $exes = @()
+    foreach ($t in $script:tabs) {
+        if ($t.Type -notin 'Steam', 'Shortcuts', 'Local') { continue }
+        foreach ($it in @($t.Items)) { if ($it.Exe -and $it.Exe -ne $g.Exe) { $exes += [string]$it.Exe } }
+    }
+
+    $plan = @{ Folders = @(); Problem = ''; Uninstaller = $null; Shortcuts = @(); Names = @(); Keep = @(); Data = @()
+               Entry = $e; Seen = @(); Exe = [string]$g.Exe }
+    if ([System.IO.Directory]::Exists($folder)) {
+        $plan.Seen += $folder
+        $inside = (Test-Within $folder $base) -and -not (Test-Within $base $folder)
+        $bad = if ($inside) { Get-FolderProblem $folder $keep } else { 'is not inside the library folder' }
+        if ($bad) { $plan.Problem = "$folder $bad" } else { $plan.Folders += $folder }
+    }
+    if (-not (Test-Within $g.Exe $folder)) {
+        # Installed somewhere of its own by an installer: that installer's
+        # uninstaller is what should take it away again.
+        $dir = Split-Path $g.Exe -Parent
+        $plan.Seen += $dir
+        $bad = Get-FolderProblem $dir ($keep + $exes)
+        if ($bad) { $plan.Problem = "$dir $bad" }
+        else {
+            $plan.Uninstaller = @(Get-ProgramsEntries $dir | Where-Object { $_.Quiet -or $_.Full })[0]
+            if (-not $plan.Uninstaller) { $plan.Folders += $dir }
+        }
+    }
+    $plan.Shortcuts = @(Get-ShortcutsInto $plan.Seen $cfg)
+
+    $taken = @{}
+    foreach ($x in $others) { foreach ($n in @(Get-LocalNames $x)) { $taken[$n] = $true } }
+    $plan.Names = @(Get-LocalNames $e | Where-Object { -not $taken[$_] } | Select-Object -Unique)
+    $plan.Keep = @($keep) + @($exes) + @($base, $script:localRoot, $script:rootDir)
+    try { $plan.Keep += [string](Get-SteamPath) } catch {}
+
+    $index = $null
+    try { $index = ([System.IO.File]::ReadAllText((Join-Path $script:localRoot 'state.json')) | ConvertFrom-Json).data } catch {}
+    $mine = @(Get-LocalData $e $base $index)
+    if ($mine.Count) {
+        # a dump another installed game uses as well stays
+        $shared = @{}
+        foreach ($x in $others) { foreach ($p in @(Get-LocalData $x $base $index)) { $shared[$p] = $true } }
+        $plan.Data = @($mine | Where-Object { -not $shared[$_] })
+    }
+    return $plan
+}
+
+# What is left elsewhere once the game has gone.
+function Get-LocalLeftovers($plan) {
+    $found = @()
+    $seen = @{}
+    $names = @{}
+    foreach ($n in $plan.Names) { $names[$n] = $true }
+    if ($names.Count) {
+        foreach ($root in @(Get-SaveRoots)) {
+            $hits = @()
+            foreach ($d in @(Get-DirEntries $root -Dirs)) {
+                if ($d.Name.StartsWith('.') -or ($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { continue }
+                if ($names[(Get-PlainName $d.Name)]) { $hits += $d.FullName; continue }
+                foreach ($s in @(Get-DirEntries $d.FullName -Dirs)) {
+                    if ($names[(Get-PlainName $s.Name)] -and
+                        -not ($s.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $hits += $s.FullName }
+                }
+            }
+            foreach ($p in $hits) {
+                if ($seen[$p]) { continue }
+                $seen[$p] = $true
+                # never a folder that is, holds or is in something else's
+                if (@($plan.Keep | Where-Object { $_ -and ((Test-Within $p $_) -or (Test-Within $_ $p)) }).Count) { continue }
+                if (@(Get-SaveRoots | Where-Object { Test-Within $_ $p }).Count) { continue }
+                $what = if ((Split-Path $p -Parent) -like '*\Programs') { 'Program files' } else { 'Saves/settings' }
+                $found += [pscustomobject]@{ Kind = 'Path'; What = $what; Path = $p; On = $true }
+            }
+        }
+    }
+    $src = Join-Path $script:localRoot "src\$($plan.Entry.id)"
+    if ("$($plan.Entry.id)" -match '^[\w-][\w.-]*$' -and [System.IO.Directory]::Exists($src)) {
+        $found += [pscustomobject]@{ Kind = 'Path'; What = 'Build files'; Path = $src; On = $true }
+    }
+    # The player's own copies of the original game, which may be hard to come
+    # by again: listed, but not ticked.
+    foreach ($p in $plan.Data) {
+        if (Test-Path -LiteralPath $p) {
+            $found += [pscustomobject]@{ Kind = 'Path'; What = 'Game data'; Path = $p; On = $false }
+        }
+    }
+    # Registry: this user's only. Anything machine-wide belongs to an installer.
+    if ($names.Count) {
+        try {
+            $soft = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software')
+            foreach ($n in $soft.GetSubKeyNames()) {
+                if ($n -in 'Classes', 'Policies', 'Microsoft', 'Wow6432Node') { continue }
+                if ($names[(Get-PlainName $n)]) {
+                    $found += [pscustomobject]@{ Kind = 'Key'; What = 'Registry'; Path = "HKCU\Software\$n"; On = $true }
+                    continue
+                }
+                $k = $null
+                try { $k = $soft.OpenSubKey($n) } catch {}
+                if (-not $k) { continue }
+                foreach ($s in $k.GetSubKeyNames()) {
+                    if ($names[(Get-PlainName $s)]) {
+                        $found += [pscustomobject]@{ Kind = 'Key'; What = 'Registry'; Path = "HKCU\Software\$n\$s"; On = $true }
+                    }
+                }
+            }
+        } catch {}
+    }
+    foreach ($d in $plan.Seen) {
+        foreach ($r in @(Get-ProgramsEntries $d | Where-Object { $_.User })) {
+            $found += [pscustomobject]@{ Kind = 'Key'; What = 'Programs list'; Path = $r.Path; On = $true }
+        }
+    }
+    foreach ($f in $found) {
+        $size = if ($f.Kind -eq 'Path') { [CLIntRecycle.Bin]::Size($f.Path) } else { [long]0 }
+        $f | Add-Member -NotePropertyName Size -NotePropertyValue $size
+    }
+    return $found
+}
+
+# A whole folder, for good. Moved aside first: that fails while anything in
+# it is open, so a game still in use is left whole rather than half deleted.
+# rd removes a link inside it without following it, and the \\?\ form takes
+# paths of any length. Handed over in a variable so no character in the path
+# means anything to cmd.
+function Remove-Tree([string]$dir) {
+    $aside = "$($dir.TrimEnd('\')).uninstalling-$PID"
+    try { [System.IO.Directory]::Move($dir, $aside) } catch { return $false }
+    $env:CLINT_RD = "\\?\$aside"
+    try {
+        $p = Start-Process (Join-Path $env:SystemRoot 'System32\cmd.exe') '/d /v:on /c rd /s /q "!CLINT_RD!"' -WindowStyle Hidden -PassThru
+        while (-not $p.HasExited) { Start-Sleep -Milliseconds 100; Protect-CoveredMenu }
+    } catch {} finally { Remove-Item Env:CLINT_RD -ErrorAction SilentlyContinue }
+    if (-not [System.IO.Directory]::Exists($aside)) { return $true }
+    try { [System.IO.Directory]::Move($aside, $dir) } catch {}   # so it can be tried again
+    return $false
+}
+
+# A program's own uninstaller, quietly where it can be. Many hand over to a
+# copy of themselves and return at once, so it is the exe going that counts.
+function Invoke-Uninstaller($u, [string]$exe) {
+    $file = ''; $rest = ''
+    if ("$($u.Full)" -match 'msiexec' -and $u.Key -match '^\{[0-9A-Fa-f-]+\}$') {
+        $file = Join-Path $env:SystemRoot 'System32\msiexec.exe'
+        $rest = "/x $($u.Key) /passive /norestart"
+    } else {
+        $cmd = if ($u.Quiet) { $u.Quiet } else { $u.Full }
+        if ($cmd -match '^\s*"([^"]+)"\s*(.*)$' -or $cmd -match '^\s*(.+?\.exe)\s*(.*)$') { $file = $Matches[1]; $rest = $Matches[2] }
+    }
+    if (-not $file) { return $false }
+    $go = @{ FilePath = $file; PassThru = $true }
+    if ($rest) { $go.ArgumentList = $rest }
+    if (-not $u.User) { $go.Verb = 'RunAs' }   # machine-wide: Windows asks
+    try { $p = Start-Process @go } catch { return $false }   # (or is told no)
+    $until = [DateTime]::UtcNow.AddMinutes(5)
+    $ended = $null
+    while ([DateTime]::UtcNow -lt $until) {
+        Start-Sleep -Milliseconds 200
+        Protect-CoveredMenu
+        if (-not (Test-Path -LiteralPath $exe)) { Start-Sleep -Seconds 1; return $true }
+        $done = $true
+        try { $done = $p.HasExited } catch {}
+        if ($done -and -not $ended) { $ended = [DateTime]::UtcNow }
+        if ($ended -and ([DateTime]::UtcNow - $ended).TotalSeconds -gt 30) { break }
+        if (Test-LaunchCancelled) { break }
+    }
+    return (-not (Test-Path -LiteralPath $exe))
+}
+
+# One leftover: folders and files to the Recycle Bin, a key saved to a .reg
+# file before it goes.
+function Remove-Leftover($f) {
+    if ($f.Kind -eq 'Path') {
+        try { [CLIntRecycle.Bin]::Delete($f.Path, (Test-RecycleDrive $f.Path)) | Out-Null } catch {}
+        return (-not (Test-Path -LiteralPath $f.Path))
+    }
+    try {
+        $dir = Join-Path $script:dataDir 'uninstalled'
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        $leaf = ($f.Path -split '\\')[-1] -replace '[<>:"/\\|?*]+', '_'
+        $save = Join-Path $dir ("{0:yyyy-MM-dd HHmmss} $leaf.reg" -f [DateTime]::Now)
+        $reg = Join-Path $env:SystemRoot 'System32\reg.exe'
+        $p = Start-Process $reg "export `"$($f.Path)`" `"$save`" /y" -WindowStyle Hidden -PassThru -Wait
+        if ($p.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $save)) { return $false }
+        $p = Start-Process $reg "delete `"$($f.Path)`" /f" -WindowStyle Hidden -PassThru -Wait
+        return ($p.ExitCode -eq 0)
+    } catch { return $false }
+}
+
+# The tick list. Returns the chosen items; B, or the first row, keeps it all.
+function Pick-Leftovers([string]$name, $found) {
+    $sel = 0
+    $found = @($found | Select-Object -First ([Math]::Max(1, $script:H - 12)))
+    while ($true) {
+        $on = @($found | Where-Object { $_.On })
+        $opts = @('Keep it all')
+        foreach ($f in $found) {
+            $short = $f.Path
+            if ($f.Kind -eq 'Path' -and (Test-Within $f.Path $env:USERPROFILE)) { $short = $f.Path.Substring($env:USERPROFILE.TrimEnd('\').Length + 1) }
+            if ($f.What -eq 'Game data') { $short = $f.Path.Substring($f.Path.IndexOf('\Game Data\') + 1) }
+            $opts += ('[{0}] {1,8}  {2,-14}  {3}' -f $(if ($f.On) { 'x' } else { ' ' }),
+                      $(if ($f.Kind -eq 'Path') { Format-Bytes $f.Size } else { '' }), $f.What, $short)
+        }
+        if ($on.Count) { $opts += "Delete what is ticked  ($($on.Count) of $($found.Count))" }
+        $c = Pick-Option "$name IS UNINSTALLED  --  DELETE WHAT IT LEFT ELSEWHERE?" $opts $sel @(
+            'Found mostly by name, so check them. A on a row ticks it or unticks it.',
+            'Files go to the Recycle Bin, unless they are too big for it or the drive has none.',
+            'Registry keys are saved to a .reg file in CLInt''s data folder first.')
+        if ($c -le 0) { return @() }
+        if ($c -gt $found.Count) { return $on }
+        $found[$c - 1].On = -not $found[$c - 1].On
+        $sel = $c
+    }
+}
+
+function Invoke-LocalUninstall($g, [string]$name) {
+    Draw-All
+    Show-Notice "Looking at what $($g.Name) has on this PC..."
+    $plan = $null
+    try { $plan = Get-LocalPlan $g } catch {}
+    if ($plan -and $plan.Problem) { Draw-All; Show-Notice "Not safe to delete: $($plan.Problem)"; return }
+    if (-not $plan -or (-not $plan.Folders.Count -and -not $plan.Uninstaller)) {
+        Draw-All
+        Show-Notice "Couldn't work out what to delete for $($g.Name)."
+        return
+    }
+    $script:rootProc = $null
+    if (Test-GameRunning $g ([System.IO.Path]::GetFileNameWithoutExtension($g.Exe))) {
+        Draw-All
+        Show-Notice "$($g.Name) is running - close it first."
+        return
+    }
+    $size = [long]0
+    $notes = @('This removes:')
+    if ($plan.Uninstaller) { $notes += "  $($plan.Uninstaller.Name)  (with its own uninstaller)" }
+    foreach ($d in $plan.Folders) {
+        $size += [CLIntRecycle.Bin]::Size($d)
+        $notes += "  $d"
+    }
+    foreach ($s in $plan.Shortcuts) { $notes += "  $s" }
+    $notes += ''
+    if ($plan.Folders.Count) { $notes += 'Folders go for good, with any saves kept inside them - not to the Recycle Bin.' }
+    $notes += 'Anything it keeps elsewhere is listed afterwards, to keep or delete.'
+    $yes = if ($size) { "Yes - uninstall it  ($(Format-Bytes $size))" } else { 'Yes - uninstall it' }
+    if ((Pick-Option "UNINSTALL $name  --  ARE YOU SURE?" @('No - keep it', $yes) 0 $notes) -ne 1) { Draw-All; return }
+
+    Draw-All
+    Show-Notice "Uninstalling $($g.Name)..."
+    $ok = $true
+    if ($plan.Uninstaller) {
+        $ok = Invoke-Uninstaller $plan.Uninstaller $plan.Exe
+        Show-MenuWindow
+    }
+    foreach ($d in $plan.Folders) { if ($ok) { $ok = Remove-Tree $d } }
+    $stuck = 0
+    $found = @()
+    if ($ok) {
+        foreach ($s in $plan.Shortcuts) {
+            # (an uninstaller may have taken its own already)
+            try { if ([System.IO.File]::Exists($s)) { [System.IO.File]::Delete($s) } } catch { $stuck++ }
+        }
+        Show-Notice "Looking for anything $($g.Name) left elsewhere..."
+        try { $found = @(Get-LocalLeftovers $plan) } catch {}
+    }
+    try { $script:localGames = @(Get-LocalGames) } catch { $script:localGames = @() }
+    Add-MaProfileTags $localGames
+    Build-Tabs
+    $script:items = @(Get-TabItems $script:tab)
+    $script:selected = [Math]::Min($script:selected, [Math]::Max(0, $script:items.Count - 1))
+    Snap-Selection
+    Snap-Viewport
+    if (-not $ok) {
+        Draw-All
+        Show-Notice "$($g.Name) couldn't be removed - is it, or its folder, open somewhere?"
+        return
+    }
+    $said = "$($g.Name) uninstalled."
+    if ($found.Count) {
+        $chosen = @(Pick-Leftovers $name $found)
+        Draw-All
+        if ($chosen.Count) { Show-Notice "Deleting what $($g.Name) left elsewhere..." }
+        $left = 0
+        foreach ($f in $chosen) { if (-not (Remove-Leftover $f)) { $left++ } }
+        if ($left)             { $said = "$($g.Name) uninstalled, but $left of its leftovers couldn't be deleted." }
+        elseif ($chosen.Count) { $said = "$($g.Name) uninstalled, and $($chosen.Count) of its leftovers deleted." }
+    }
+    if ($stuck) { $said = "$($g.Name) uninstalled, but $stuck shortcut(s) to it couldn't be removed." }
+    Draw-All
+    Show-Notice $said
 }
 
 # Y on a folder row: the one thing to do to a folder from here.
