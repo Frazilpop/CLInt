@@ -1482,15 +1482,38 @@ function Stop-Current {
 
 function Invoke-Seek([int]$delta) {
     if ($script:mp -eq [IntPtr]::Zero) { return }
-    $t = [CLIntVlc.N]::libvlc_media_player_get_time($script:mp)
-    if ($t -lt 0) { $t = $script:lastTime * 1000 }
+    $label = '{0}{1}s' -f $(if ($delta -gt 0) { '+' } else { '' }), $delta
+    # A press before the resume seek has even been issued moves the resume
+    # spot itself: the timer issues it once the file plays, and a seek of
+    # our own now would be dropped or overridden by it. Down to 0 means
+    # "from the start", which is just no resume.
+    if ($script:seekTo -gt 0) {
+        $sec = [Math]::Max(0, $script:seekTo + $delta)
+        if ($script:lastLen -gt 0) { $sec = [Math]::Min($sec, $script:lastLen - 3) }
+        $script:seekTo   = $sec
+        $script:lastTime = $sec
+        Show-Osd $label
+        return
+    }
+    # Mid-landing (the resume seek above, or a slow earlier seek), libvlc
+    # still reports where it was BEFORE that seek - 0, for a resume - so
+    # step from where it is going, not from there.
+    if ($script:landSec -ge 0) {
+        $t = [long]$script:landSec * 1000
+    } else {
+        $t = [CLIntVlc.N]::libvlc_media_player_get_time($script:mp)
+        if ($t -lt 0) { $t = $script:lastTime * 1000 }
+    }
     $new = [Math]::Max(0, $t + ($delta * 1000))
     if ($script:lastLen -gt 0) { $new = [Math]::Min($new, ($script:lastLen - 3) * 1000) }
     [CLIntVlc.N]::libvlc_media_player_set_time($script:mp, [long]$new)
     $script:lastTime  = [int]($new / 1000)
     $script:seekGuard = [Environment]::TickCount + 700
-    Set-SeekTarget $script:lastTime
-    Show-Osd ('{0}{1}s' -f $(if ($delta -gt 0) { '+' } else { '' }), $delta)
+    # Keeps a resume's remaining re-asks, now aimed at the new spot - the
+    # same slow drive that held the resume up can drop this one too.
+    $retries = $(if ($script:landSec -ge 0) { $script:landRetry } else { 0 })
+    Set-SeekTarget $script:lastTime $retries
+    Show-Osd $label
 }
 
 # Straight to a spot, for the bar. Same three-seconds-short-of-the-end
@@ -1507,8 +1530,9 @@ function Set-PlayTime([int]$sec) {
 
 # Note where a seek is headed, so the timer keeps showing that spot until
 # libvlc's own clock gets there (see $landSec). $retries > 0 only for the
-# resume seek. A user seek replaces any landing in progress - including a
-# resume's retries, which must not drag the film back afterwards.
+# resume seek. A user seek replaces any landing in progress; a D-pad step
+# carries a resume's remaining retries over to its own target, so they
+# re-ask for the new spot and never drag the film back to the old one.
 function Set-SeekTarget([int]$sec, [int]$retries = 0) {
     $now = [Environment]::TickCount
     $script:landSec     = $sec
