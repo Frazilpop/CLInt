@@ -58,10 +58,37 @@ param(
     # Past this percentage of the file, stopping still counts as a full
     # watch (SETTINGS -> Video settings) - nobody owes the credits a
     # viewing. 100 keeps the strict rule: only the last half-minute counts.
-    [int]$WatchedPct = 100
+    [int]$WatchedPct = 100,
+    # CLInt's record of a Motion Assistant profile lent to this process for
+    # the film (SETTINGS -> Video settings; see Enter-VideoMaProfile there):
+    # "<borrowed file> TAB <backup>". Handed back at FormClosing, before the
+    # menu is shown again, so the menu coming to the front is what makes MA
+    # re-apply the user's own profile.
+    [string]$MaRestore = ''
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Hand back the Motion Assistant profile CLInt lent this process (see
+# -MaRestore). The same rules as CLInt's Exit-VideoMaProfile, duplicated so
+# the player stays standalone: the record is spent only once the user's
+# file has landed, so anything left over is CLInt's to retry.
+function Restore-MaProfile {
+    if (-not $MaRestore -or -not (Test-Path -LiteralPath $MaRestore)) { return }
+    try {
+        $bits = ((Get-Content -LiteralPath $MaRestore -Raw) -split "`r?`n")[0] -split "`t"
+        if ($bits.Count -ge 2 -and $bits[0] -and (Test-Path -LiteralPath $bits[1])) {
+            $done = $false
+            for ($i = 0; $i -lt 5 -and -not $done; $i++) {
+                try { Copy-Item -LiteralPath $bits[1] -Destination $bits[0] -Force; $done = $true }
+                catch { Start-Sleep -Milliseconds 100 }
+            }
+            if (-not $done) { return }
+            Remove-Item -LiteralPath $bits[1] -Force -ErrorAction SilentlyContinue
+        }
+        Remove-Item -LiteralPath $MaRestore -Force -ErrorAction SilentlyContinue
+    } catch {}
+}
 
 # --------------------------------------------------------------- libvlc ---
 # Only the calls this player actually makes. libvlc's ABI is stable across
@@ -2110,6 +2137,7 @@ $form.Add_Shown({
 
 $form.Add_FormClosing({
     $timer.Stop()
+    Restore-MaProfile
     Stop-Current
     Save-State
     # The hand-back, done while this window is still up so there is no
@@ -2143,6 +2171,7 @@ try {
         "$([DateTime]::Now.ToString('s'))  $($_.Exception.ToString())" | Set-Content $log -Encoding utf8
     } catch {}
 } finally {
+    try { Restore-MaProfile } catch {}
     try { Stop-Current } catch {}
     try { Save-State } catch {}
     if ($StateFile) {

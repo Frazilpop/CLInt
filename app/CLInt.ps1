@@ -1310,6 +1310,102 @@ function Repair-GyroState {
 # armer is what the general profile is supposed to rest at once it has.
 if ($gyroEnabled) { Repair-GyroState; Assert-GyroArmer }
 
+# ------------------------------------------------------ VIDEO PROFILE ---
+# A Motion Assistant profile of the user's choosing - fans, TDP, GPU clock,
+# the lot - for as long as the built-in player is up (SETTINGS -> Video
+# settings). MA picks a process profile by the foreground window owner's
+# ProcessName, and the player is a PowerShell window, so it gets MA's
+# 'powershell' profile like the menu does; a per-app profile made for VLC
+# only ever applies to vlc.exe. MA reads the profile FILE each time it
+# applies it, but only knows which process profiles exist from its own
+# startup, so the one lever that works without restarting MA is the
+# contents of the file it already knows: for the length of the film,
+# Process\powershell.ini holds a byte copy of the chosen profile, and the
+# user's own file is put back the moment the film closes. The player puts
+# it back itself at FormClosing, before the menu is shown again, so the
+# menu taking the foreground is what makes MA re-apply the real one; CLInt
+# repeats that after the wait (a killed player) and at startup (a killed
+# everything). A tweak made in MA's own UI while a film plays lands in the
+# borrowed copy and goes with it - accepted.
+$maVideoRecord = Join-Path $script:dataDir 'ma-video-restore.txt'
+$maVideoBackup = Join-Path $script:dataDir 'ma-video-backup.ini'
+
+# The process profile MA will apply to the player, or $null when there is
+# none (no MA, or no profile for that process name - a new file would need
+# an MA restart to be noticed, so the feature simply is not offered).
+function Get-MaVideoTarget {
+    if (-not $script:playerHost) { return $null }
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($script:playerHost)
+    $p = Join-Path $script:maDir "Profiles\Process\$name.ini"
+    if (Test-Path -LiteralPath $p) { return $p }
+    return $null
+}
+
+# 'Process\<name>' and 'General\<name>' for every MA profile the player
+# could borrow - everything but the file being borrowed into.
+function Get-MaVideoChoices {
+    $t = Get-MaVideoTarget
+    $out = @()
+    foreach ($kind in 'Process', 'General') {
+        $dir = Join-Path $script:maDir "Profiles\$kind"
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*.ini' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            if ($t -and $f.FullName -eq $t) { continue }
+            $out += "$kind\$($f.BaseName)"
+        }
+    }
+    return $out
+}
+
+function Get-MaVideoLabel([string]$choice) {
+    if (-not $choice) { return 'off' }
+    $name = ($choice -split '\\', 2)[-1]
+    if (-not (Test-Path -LiteralPath (Join-Path $script:maDir "Profiles\$choice.ini"))) { return "$name (missing)" }
+    return $name
+}
+
+# Put the user's own profile back. Safe to call any time: no record, no-op.
+# The record is only spent once the copy has landed, so a file MA happened
+# to have open is retried at the next call rather than forgotten.
+function Exit-VideoMaProfile {
+    if (-not (Test-Path -LiteralPath $script:maVideoRecord)) { return }
+    try {
+        $bits = ((Get-Content -LiteralPath $script:maVideoRecord -Raw) -split "`r?`n")[0] -split "`t"
+        if ($bits.Count -ge 2 -and $bits[0] -and (Test-Path -LiteralPath $bits[1])) {
+            $done = $false
+            for ($i = 0; $i -lt 5 -and -not $done; $i++) {
+                try { Copy-Item -LiteralPath $bits[1] -Destination $bits[0] -Force; $done = $true }
+                catch { Start-Sleep -Milliseconds 100 }
+            }
+            if (-not $done) { return }
+            Remove-Item -LiteralPath $bits[1] -Force -ErrorAction SilentlyContinue
+        }
+        Remove-Item -LiteralPath $script:maVideoRecord -Force -ErrorAction SilentlyContinue
+    } catch {}
+}
+
+# Lend the chosen profile to the player. Returns $true when the swap is in
+# place (and so a restore is owed). Backup first, then the record, then the
+# swap: at every step a crash leaves something Exit-VideoMaProfile can undo.
+function Enter-VideoMaProfile {
+    if (-not $script:videoMaProfile) { return $false }
+    $t = Get-MaVideoTarget
+    if (-not $t) { return $false }
+    $src = Join-Path $script:maDir "Profiles\$($script:videoMaProfile).ini"
+    if (-not (Test-Path -LiteralPath $src)) { return $false }
+    Exit-VideoMaProfile   # an unspent swap goes back first: the backup must be the user's own file
+    if (Test-Path -LiteralPath $script:maVideoRecord) { return $false }
+    try {
+        Copy-Item -LiteralPath $t -Destination $script:maVideoBackup -Force
+        Set-Content -LiteralPath $script:maVideoRecord -Value "$t`t$($script:maVideoBackup)" -Encoding utf8
+        Copy-Item -LiteralPath $src -Destination $t -Force
+        return $true
+    } catch {
+        Exit-VideoMaProfile
+        return $false
+    }
+}
+Exit-VideoMaProfile
+
 if ($List) {
     if ($games.Count -eq 0) { Write-Host "No installed Steam games found."; exit 1 }
     $games |
@@ -2559,6 +2655,11 @@ try {
         $watchedPct = [int]$settings['WatchedPercent']
     }
 } catch {}
+# The Motion Assistant profile the built-in player borrows while a film is
+# up ('Process\<name>' / 'General\<name>'), or '' for none - see
+# Enter-VideoMaProfile. Off unless chosen.
+$videoMaProfile = ''
+if ($settings['VideoMaProfile']) { $videoMaProfile = [string]$settings['VideoMaProfile'] }
 $watchFile = Join-Path $script:dataDir 'watch-history.json'
 $watchMap = @{}
 if (Test-Path $watchFile) {
@@ -3235,6 +3336,12 @@ function Get-VideoSettingsItems {
         # honour this - shown under its row for the same reason as above.
         $list += [pscustomobject]@{ Key = 'WatchedAt'
                                     Name = ('Counts as watched at'.PadRight(30) + "$($script:watchedPct)%") }
+        # Only where Motion Assistant has a profile for the player's own
+        # process - the file the chosen one is lent into.
+        if (Get-MaVideoTarget) {
+            $list += [pscustomobject]@{ Key = 'VideoMaProfile'
+                                        Name = ('Motion Assistant profile'.PadRight(30) + (Get-MaVideoLabel $script:videoMaProfile)) }
+        }
     }
     $list += [pscustomobject]@{ Key = 'VideoHist'
                                 Name = ('Video history'.PadRight(30) + $(if ($script:videoHistEnabled) { 'on' } else { 'off' })) }
@@ -4581,6 +4688,20 @@ function Invoke-SettingsAction([string]$key) {
                 'Only a video played right to the end counts as watched.'
             } else {
                 "Stopping after $($script:watchedPct)% of a video now counts as a full watch."
+            }
+        }
+        'VideoMaProfile' {
+            # Off, then every MA profile in turn - read fresh each press, so
+            # one made in MA a minute ago is already in the cycle.
+            $opts = @('') + @(Get-MaVideoChoices)
+            $i = [array]::IndexOf($opts, $script:videoMaProfile)
+            $script:videoMaProfile = $opts[($i + 1) % $opts.Count]
+            $settings['VideoMaProfile'] = $script:videoMaProfile
+            Save-Settings
+            $script:pendingNotice = if ($script:videoMaProfile) {
+                "Videos now use the '$(Get-MaVideoLabel $script:videoMaProfile)' profile from Motion Assistant."
+            } else {
+                'Videos use whatever Motion Assistant profile is current.'
             }
         }
         'VideoHist' {
@@ -6458,12 +6579,28 @@ try {
                         if ($v.Resume -and ($script:videoHistEnabled -or $v.Watching)) {
                             $pargs += @('-Start', [string][int]$v.Resume)
                         }
+                        # The chosen MA profile, lent to the player's process
+                        # name for the film (see Enter-VideoMaProfile). The
+                        # player hands it back itself before the menu shows
+                        # again. The limits as they stand are kept too: the
+                        # menu's own profile may not set a TDP at all, and
+                        # then nothing else would undo the film's.
+                        $maLent = $false
+                        $tdpBeforeFilm = $null
+                        try {
+                            $maLent = Enter-VideoMaProfile
+                            if ($maLent) {
+                                $pargs += @('-MaRestore', "`"$($script:maVideoRecord)`"")
+                                if ($tdpEnabled) { $tdpBeforeFilm = Get-CurrentTdp }
+                            }
+                        } catch {}
                         $proc = $null
                         try {
                             $proc = Start-Process $script:playerHost -ArgumentList $pargs -PassThru -WindowStyle Hidden
                         } catch {}
                         $script:tabRestore = $true   # see Show-MenuWindow
                         if (-not $proc) {
+                            Exit-VideoMaProfile
                             Show-MenuWindow
                             $script:pendingNotice = 'The built-in player would not start. SETTINGS -> Video settings can switch back to the default app.'
                         } else {
@@ -6519,6 +6656,16 @@ try {
                                 Start-Sleep -Milliseconds 300
                             }
                             Remove-Item $playerHwnd -Force -ErrorAction SilentlyContinue
+                            # Normally already done by the player; this is for
+                            # one that was killed. Before Show-MenuWindow, so
+                            # the menu taking the foreground re-applies the
+                            # user's own profile, not the borrowed one.
+                            if ($maLent) {
+                                Exit-VideoMaProfile
+                                if ($tdpBeforeFilm) {
+                                    try { Set-Tdp $tdpBeforeFilm.Stapm $tdpBeforeFilm.Fast $tdpBeforeFilm.Slow } catch {}
+                                }
+                            }
                             Show-MenuWindow
                             # One run can cover several files (LB/RB walks the
                             # folder), so every row it reports is folded back in,

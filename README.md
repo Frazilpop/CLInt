@@ -70,6 +70,22 @@ back up). Delete the folder afterwards if you want CLInt gone completely.
   
   This feature is auto-detected and hidden if Motion Assistant is not installed.
 
+## Video profile – Motion Assistant support (for WIN GPD Devices)
+
+  CLInt's own player is a PowerShell window, so Motion Assistant gives it
+  your `powershell` profile — a profile made for VLC never applies to it.
+  **SETTINGS → Video settings → Motion Assistant profile** picks one of
+  your Motion Assistant profiles (A steps through them) to use instead
+  while a video plays: fans, TDP, everything in it. For the length of the
+  film CLInt puts that profile's contents in place of your `powershell`
+  profile, then puts your own file back as the player closes, along with
+  the TDP you had before. If anything crashes mid-film, the next CLInt
+  start puts it back.
+
+  It's shown only when Motion Assistant has a profile for PowerShell. A
+  change made in Motion Assistant's own window while a video plays is lost
+  when the film ends, because it lands in the borrowed copy.
+
 ## Gyro – Motion Assistant support (for WIN GPD Devices)
 
   Per-game gyro aiming, for handhelds whose Motion Assistant provides it.
