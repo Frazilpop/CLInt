@@ -1310,6 +1310,61 @@ function Repair-GyroState {
 # armer is what the general profile is supposed to rest at once it has.
 if ($gyroEnabled) { Repair-GyroState; Assert-GyroArmer }
 
+# ---------------------------------------------------------- TDP LEND ---
+# Setting the wattage with ryzenadj is not enough on its own while MA runs:
+# its one-second monitor (Form1.OneSecondHandler, V1.2.0.9) re-applies ITS
+# OWN current TDP whenever package power climbs past that value + 2 W - a
+# power-overshoot guard. So a game CLInt sets to 15 W under a profile that
+# says 12 W is pulled back to 12 W every few seconds once it is drawing
+# real power; a game set BELOW MA's value is left alone, which is why this
+# only shows when the profile's wattage is the lower one. MA's own value
+# comes from the profile it applies when the game takes the foreground
+# (the general profile - games with a profile of their own skip CLInt's
+# TDP entirely), so for the length of the game that profile carries the
+# game's wattage, the gyro's borrow-a-key pattern again: AC and DC both
+# (MA picks by power state) and AutoSetTDP, without which MA would not
+# take a wattage from the file at all. The keys go back on exit, and a
+# record in data\ covers a CLInt that dies mid-game.
+$tdpLendFile = Join-Path $script:dataDir 'tdp-restore.txt'
+$TDP_LEND_KEYS = @('ACTDP', 'DCTDP', 'AutoSetTDP')
+
+function Set-GameTdpLend([int]$watts) {
+    if (-not $script:gyroEnabled -or -not $watts) { return $null }
+    $path = Get-MaGeneralProfile
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $prev = @($script:TDP_LEND_KEYS | ForEach-Object { Read-MaIni $path $_ })
+    # The record goes to disk before any key moves (see Repair-TdpLend).
+    try { (@($path) + $prev) -join "`t" | Set-Content $script:tdpLendFile -Encoding utf8 } catch { return $null }
+    Write-MaIni $path 'ACTDP' "$watts" | Out-Null
+    Write-MaIni $path 'DCTDP' "$watts" | Out-Null
+    Write-MaIni $path 'AutoSetTDP' 'True' | Out-Null
+    return [pscustomobject]@{ Path = $path; Prev = $prev }
+}
+
+# Exactly what was found goes back, absence included (Restore-MaKey).
+function Restore-GameTdpLend($state) {
+    if (-not $state) { return }
+    for ($i = 0; $i -lt $script:TDP_LEND_KEYS.Count; $i++) {
+        Restore-MaKey $state.Path $script:TDP_LEND_KEYS[$i] $state.Prev[$i]
+    }
+    try { Remove-Item $script:tdpLendFile -Force -ErrorAction SilentlyContinue } catch {}
+}
+
+# A previous session died with a game's wattage still lent out: put it back
+# before anything else reads the profile. First line, not a trimmed file -
+# an empty trailing field means the key was absent and must be deleted.
+function Repair-TdpLend {
+    if (-not (Test-Path $script:tdpLendFile)) { return }
+    try {
+        $bits = ((Get-Content $script:tdpLendFile -Raw) -split "`r?`n")[0] -split "`t"
+        if ($bits.Count -ge 4 -and $bits[0] -and (Test-Path -LiteralPath $bits[0])) {
+            Restore-GameTdpLend ([pscustomobject]@{ Path = $bits[0]; Prev = @($bits[1].Trim(), $bits[2].Trim(), $bits[3].Trim()) })
+        }
+    } catch {}
+    try { Remove-Item $script:tdpLendFile -Force -ErrorAction SilentlyContinue } catch {}
+}
+if ($gyroEnabled -and $tdpEnabled) { Repair-TdpLend }
+
 # ------------------------------------------------------ VIDEO PROFILE ---
 # A Motion Assistant profile of the user's choosing - fans, TDP, GPU clock,
 # the lot - for as long as the built-in player is up (SETTINGS -> Video
@@ -6843,8 +6898,12 @@ try {
                     $tdpWatts = 0
                     Write-Host "   TDP: managed by Motion Assistant ($($g.MaProfile).ini)" -ForegroundColor DarkYellow
                 }
+                $tdpLend = $null
                 if ($tdpEnabled -and $tdpWatts) {
                     $prevTdp = Get-CurrentTdp
+                    # Before the game exists, like the gyro key: MA reads the
+                    # profile when the game takes the foreground.
+                    $tdpLend = Set-GameTdpLend $tdpWatts
                     Set-Tdp $tdpWatts ($tdpWatts + 1) $tdpWatts
                     Write-Host "   TDP: $($tdpWatts)W (reverts on exit)" -ForegroundColor $theme.Notice
                 }
@@ -6925,6 +6984,9 @@ try {
                     if (-not $script:landingPainted) { Draw-LandingScreen $g $t0 }
                     $landedAt = [DateTime]::Now
                 }
+                # The profile first, so MA's next read (the menu taking the
+                # foreground) can't hand the game's wattage back.
+                Restore-GameTdpLend $tdpLend
                 if ($prevTdp) { Set-Tdp $prevTdp.Stapm $prevTdp.Fast $prevTdp.Slow }
                 # Puts the game's key back so the next game starts from the
                 # user's own setting, and makes sure the profile MA reads now
