@@ -1116,8 +1116,14 @@ $osd.Add_Paint({
         $bFill  = New-Object Drawing.SolidBrush($ink.Accent)
         try {
             $g.FillRectangle($bTrack, $tx0, $mid - [int]($th / 2), $tw, $th)
-            if ($fill -gt 0) { $g.FillRectangle($bFill, $tx0, $mid - [int]($th / 2), $fill, $th) }
-            $g.FillRectangle($bFill, $kx, $mid - [int]($kh / 2), $kw, $kh)
+            # Until the length is known there is no "where" to show: a
+            # playhead drawn then sits at the start and jumps to a resume
+            # spot a moment later. The track alone, and the playhead
+            # arrives where it belongs.
+            if ($script:lastLen -gt 0) {
+                if ($fill -gt 0) { $g.FillRectangle($bFill, $tx0, $mid - [int]($th / 2), $fill, $th) }
+                $g.FillRectangle($bFill, $kx, $mid - [int]($kh / 2), $kw, $kh)
+            }
         } finally { $bTrack.Dispose(); $bFill.Dispose() }
 
         # Where a press counts, for the mouse handlers: the whole bar from
@@ -1929,7 +1935,11 @@ $timer.Add_Tick({
             $script:seekGuard   = $now + 700
         }
     }
-    if ($t -ge 0 -and -not $script:dragging -and $script:landSec -lt 0 -and $now -ge $script:seekGuard) { $script:lastTime = [int]($t / 1000) }
+    # Not while a resume is still waiting to be issued ($seekTo): libvlc is
+    # at 0 then, and believing it put the bar back to the start for the
+    # moment between the file opening and the seek going out.
+    if ($t -ge 0 -and -not $script:dragging -and $script:seekTo -le 0 -and
+        $script:landSec -lt 0 -and $now -ge $script:seekGuard) { $script:lastTime = [int]($t / 1000) }
 
     # A pause spent minimized or behind another window (fullscreen too, where
     # $away above does not look) is one the resume must un-stick after. See
