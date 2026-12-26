@@ -66,10 +66,10 @@ if (-not (Test-Path $script:dataDir)) { New-Item -ItemType Directory -Force $scr
 # as well as the handle, so a stale file left by a crash resolves to
 # nothing rather than to some unrelated window Windows has since recycled
 # the handle for.
-try {
+if (-not $List) { try {
     Set-Content (Join-Path $script:dataDir 'clint.hwnd') `
         ([int64](Get-Process -Id $PID).MainWindowHandle) -Encoding Ascii
-} catch {}   # read-only data folder must never stop the menu from starting
+} catch {} }   # read-only data folder must never stop the menu from starting
 
 # One-time migration from older layouts. Only acts when leftovers exist:
 # moves pre-v0.2.10 root data files into data\, sweeps stale root script
@@ -440,12 +440,65 @@ function Get-SteamLastPlayed {
 # fields (both settable in-app): "Name" overrides the auto-derived title,
 # "Icon" picks a mascot from the catalog. A top-level "Theme" selects the
 # color theme.
+
+# Every JSON store in data\ goes through these. A write lands in a .tmp file
+# and is swapped in whole, with the previous version kept as .bak: writing in
+# place means a power cut can leave a file of nothing, and a settings.json
+# like that used to stop CLInt opening at all.
+function Save-DataFile([string]$path, [string]$text) {
+    $tmp = "$path.tmp"
+    $enc = New-Object System.Text.UTF8Encoding $true   # PS 5.1 needs the BOM to read it back as UTF-8
+    $fs = [System.IO.File]::Create($tmp)
+    try {
+        foreach ($b in $enc.GetPreamble(), $enc.GetBytes($text)) { $fs.Write($b, 0, $b.Length) }
+        $fs.Flush($true)   # onto the disk before the swap, not just into the cache
+    } finally { $fs.Dispose() }
+    if ([System.IO.File]::Exists($path)) {
+        try { [System.IO.File]::Replace($tmp, $path, "$path.bak") }
+        catch {   # a file system without the swap, or something holding the file
+            [System.IO.File]::Copy($tmp, $path, $true)
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        # Deleted on purpose (a reset, a cleared history): its backup goes too.
+        Remove-Item -LiteralPath "$path.bak" -Force -ErrorAction SilentlyContinue
+        [System.IO.File]::Move($tmp, $path)
+    }
+}
+function Remove-DataFile([string]$path) {
+    Remove-Item -LiteralPath $path, "$path.bak" -Force -ErrorAction SilentlyContinue
+}
+# The object in the file, or $null when there is none. A damaged file is set
+# aside as .damaged, logged, and answered from the backup where there is one.
+$script:dataNotice = $null
+function Read-DataFile([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $why = 'not a settings object'
+    try {
+        $o = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        if ($o -is [System.Management.Automation.PSCustomObject]) { return $o }
+    } catch { $why = $_.Exception.Message }
+    $o = $null
+    try { $o = Get-Content -LiteralPath "$path.bak" -Raw | ConvertFrom-Json } catch {}
+    if ($o -isnot [System.Management.Automation.PSCustomObject]) { $o = $null }
+    $leaf = Split-Path $path -Leaf
+    $did = if ($o) { 'the previous version was restored' } else { 'it was reset' }
+    try {
+        Move-Item -LiteralPath $path "$path.damaged" -Force
+        if ($o) { Copy-Item -LiteralPath "$path.bak" $path -Force }
+    } catch {}
+    $script:dataNotice = "$leaf was damaged - $did."
+    try {
+        "$(Get-Date -Format s)  $leaf was damaged ($why) - $did`n" |
+            Add-Content (Join-Path $script:dataDir 'error.log')
+    } catch {}
+    return $o
+}
+
 $settingsFile = Join-Path $script:dataDir 'settings.json'
 $settings = @{}
-if (Test-Path $settingsFile) {
-    (Get-Content $settingsFile -Raw | ConvertFrom-Json).PSObject.Properties |
-        ForEach-Object { $settings[$_.Name] = $_.Value }
-}
+$saved = Read-DataFile $settingsFile
+if ($saved) { $saved.PSObject.Properties | ForEach-Object { $settings[$_.Name] = $_.Value } }
 $firstRunSetup = $false
 if (-not $settings.ContainsKey('Tabs')) {
     # (Key-existence check, not truthiness: an empty Tabs array is a valid
@@ -485,7 +538,7 @@ $settings['Tabs'] = @($settings['Tabs'] | ForEach-Object {
 })
 
 function Save-Settings {
-    $settings | ConvertTo-Json -Depth 5 | Set-Content $settingsFile -Encoding utf8
+    Save-DataFile $settingsFile ($settings | ConvertTo-Json -Depth 5)
 }
 
 # The Steam library is only scanned when a Steam tab is configured (or for
@@ -647,13 +700,13 @@ $tdpEnabled = Test-Path $ryzenAdj
 $tdpModes   = @(0, 12, 15, 18, 5)          # 0 = leave TDP alone
 $tdpFile    = Join-Path $script:dataDir 'tdp-settings.json'
 $tdpMap     = @{}
-if (Test-Path $tdpFile) {
-    (Get-Content $tdpFile -Raw | ConvertFrom-Json).PSObject.Properties |
-        ForEach-Object { $tdpMap[$_.Name] = [int]$_.Value }
+$saved = Read-DataFile $tdpFile
+if ($saved) {
+    $saved.PSObject.Properties | ForEach-Object { try { $tdpMap[$_.Name] = [int]$_.Value } catch {} }
 }
 
 function Save-TdpMap {
-    [pscustomobject]$tdpMap | ConvertTo-Json | Set-Content $tdpFile -Encoding utf8
+    Save-DataFile $tdpFile ([pscustomobject]$tdpMap | ConvertTo-Json)
 }
 
 function Get-GameTdp($game) {
@@ -679,6 +732,7 @@ function Get-TdpLabel([int]$watts) {
 }
 
 function Get-CurrentTdp {
+    $ErrorActionPreference = 'Continue'   # under Stop, PS 5.1 throws on any stderr, 2>$null or not
     $info = (& $ryzenAdj --info 2>$null) -join "`n"
     $m = @{}
     foreach ($pair in @(@('Stapm','STAPM LIMIT'), @('Fast','PPT LIMIT FAST'), @('Slow','PPT LIMIT SLOW'))) {
@@ -690,6 +744,7 @@ function Get-CurrentTdp {
 }
 
 function Set-Tdp([double]$stapmW, [double]$fastW, [double]$slowW) {
+    $ErrorActionPreference = 'Continue'   # see Get-CurrentTdp
     & $ryzenAdj "--stapm-limit=$([int]($stapmW * 1000))" `
                 "--fast-limit=$([int]($fastW * 1000))" `
                 "--slow-limit=$([int]($slowW * 1000))" 2>$null | Out-Null
@@ -817,9 +872,10 @@ $gyroRestoreFile = Join-Path $script:dataDir 'gyro-restore.txt'
 # rather than trusted.
 function Read-GyroMap {
     $map = @{}
-    if (-not (Test-Path $script:gyroFile)) { return $map }
+    $saved = Read-DataFile $script:gyroFile
+    if (-not $saved) { return $map }
     try {
-        (Get-Content $script:gyroFile -Raw | ConvertFrom-Json).PSObject.Properties |
+        $saved.PSObject.Properties |
             ForEach-Object {
                 $v = $_.Value
                 $mode = $null
@@ -844,8 +900,7 @@ $gyroMap = Read-GyroMap
 # -Depth because the values are objects now: the default of 2 would write the
 # per-game entry out as a type name instead of its two keys.
 function Save-GyroMap {
-    [pscustomobject]$script:gyroMap | ConvertTo-Json -Depth 4 |
-        Set-Content $script:gyroFile -Encoding utf8
+    Save-DataFile $script:gyroFile ([pscustomobject]$script:gyroMap | ConvertTo-Json -Depth 4)
 }
 
 # The mode this game is set to, or $null for off - so the callers that only
@@ -1034,6 +1089,7 @@ function Assert-MenuGyroOff([string]$except) {
 # while the game is running nothing else would ever put MA's key back, and
 # every later game would inherit a gyro setting nobody asked for.
 function Set-GameGyroOn($game, [string]$mode, [string]$trigger) {
+    Repair-GyroState   # one still outstanding goes back first, as with the TDP lend
     $path = Get-MaGyroProfile $game
     if (-not $path -or -not (Test-Path $path)) { return $null }
     if (-not $mode)    { $mode    = $script:GYRO_MOUSE }
@@ -1308,7 +1364,9 @@ function Repair-GyroState {
 }
 # Repair first, then arm: a crash record puts the borrowed keys back, and the
 # armer is what the general profile is supposed to rest at once it has.
-if ($gyroEnabled) { Repair-GyroState; Assert-GyroArmer }
+# (Not for -List: it can run beside a live menu with a game up, whose
+# borrowed keys are not leftovers.)
+if ($gyroEnabled -and -not $List) { Repair-GyroState; Assert-GyroArmer }
 
 # ---------------------------------------------------------- TDP LEND ---
 # Setting the wattage with ryzenadj is not enough on its own while MA runs:
@@ -1330,6 +1388,9 @@ $TDP_LEND_KEYS = @('ACTDP', 'DCTDP', 'AutoSetTDP')
 
 function Set-GameTdpLend([int]$watts) {
     if (-not $script:gyroEnabled -or -not $watts) { return $null }
+    # A lend still outstanding goes back first: what is recorded below must be
+    # the user's own wattage, never the last game's.
+    Repair-TdpLend
     $path = Get-MaGeneralProfile
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     $prev = @($script:TDP_LEND_KEYS | ForEach-Object { Read-MaIni $path $_ })
@@ -1363,7 +1424,7 @@ function Repair-TdpLend {
     } catch {}
     try { Remove-Item $script:tdpLendFile -Force -ErrorAction SilentlyContinue } catch {}
 }
-if ($gyroEnabled -and $tdpEnabled) { Repair-TdpLend }
+if ($gyroEnabled -and $tdpEnabled -and -not $List) { Repair-TdpLend }
 
 # ------------------------------------------------------ VIDEO PROFILE ---
 # A Motion Assistant profile of the user's choosing - fans, TDP, GPU clock,
@@ -1459,7 +1520,7 @@ function Enter-VideoMaProfile {
         return $false
     }
 }
-Exit-VideoMaProfile
+if (-not $List) { Exit-VideoMaProfile }
 
 if ($List) {
     if ($games.Count -eq 0) { Write-Host "No installed Steam games found."; exit 1 }
@@ -1480,6 +1541,9 @@ if ($List) {
 try {
     Add-Type -Namespace CLI -Name Native -MemberDefinition @'
 [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int h);
+// Environment.TickCount goes negative after 24.9 days without a restart, and
+// every "is it time yet" against it then stalls for weeks. This one doesn't.
+[DllImport("kernel32.dll")] public static extern long GetTickCount64();
 [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
 public struct CONSOLE_FONT_INFOEX {
     public uint cbSize; public uint nFont; public short SizeX; public short SizeY;
@@ -2588,14 +2652,10 @@ function Get-RecentDaysLabel([int]$d) {
 }
 $recentFile = Join-Path $script:dataDir 'recent.json'
 $recentMap = @{}
-if (Test-Path $recentFile) {
-    try {
-        (Get-Content $recentFile -Raw | ConvertFrom-Json).PSObject.Properties |
-            ForEach-Object { $recentMap[$_.Name] = $_.Value }
-    } catch {}
-}
+$saved = Read-DataFile $recentFile
+if ($saved) { $saved.PSObject.Properties | ForEach-Object { $recentMap[$_.Name] = $_.Value } }
 function Save-RecentMap {
-    try { [pscustomobject]$script:recentMap | ConvertTo-Json | Set-Content $script:recentFile -Encoding utf8 } catch {}
+    try { Save-DataFile $script:recentFile ([pscustomobject]$script:recentMap | ConvertTo-Json) } catch {}
 }
 function Record-Play($game) {
     $script:recentMap[[string]$game.AppId] = [pscustomobject]@{
@@ -2717,14 +2777,10 @@ $videoMaProfile = ''
 if ($settings['VideoMaProfile']) { $videoMaProfile = [string]$settings['VideoMaProfile'] }
 $watchFile = Join-Path $script:dataDir 'watch-history.json'
 $watchMap = @{}
-if (Test-Path $watchFile) {
-    try {
-        (Get-Content $watchFile -Raw | ConvertFrom-Json).PSObject.Properties |
-            ForEach-Object { $watchMap[$_.Name] = $_.Value }
-    } catch {}
-}
+$saved = Read-DataFile $watchFile
+if ($saved) { $saved.PSObject.Properties | ForEach-Object { $watchMap[$_.Name] = $_.Value } }
 function Save-WatchMap {
-    try { [pscustomobject]$script:watchMap | ConvertTo-Json | Set-Content $script:watchFile -Encoding utf8 } catch {}
+    try { Save-DataFile $script:watchFile ([pscustomobject]$script:watchMap | ConvertTo-Json) } catch {}
 }
 function Record-VideoPlay([string]$path) {
     $k = $path.ToLower()
@@ -2765,14 +2821,10 @@ function Set-VideoPlays([string]$path, [int]$n) {
 # so one show's dismissal can never quiet another's.
 $upNextSkipFile = Join-Path $script:dataDir 'upnext-skip.json'
 $upNextSkip = @{}
-if (Test-Path $upNextSkipFile) {
-    try {
-        (Get-Content $upNextSkipFile -Raw | ConvertFrom-Json).PSObject.Properties |
-            ForEach-Object { $upNextSkip[$_.Name] = $_.Value }
-    } catch {}
-}
+$saved = Read-DataFile $upNextSkipFile
+if ($saved) { $saved.PSObject.Properties | ForEach-Object { $upNextSkip[$_.Name] = $_.Value } }
 function Save-UpNextSkip {
-    try { [pscustomobject]$script:upNextSkip | ConvertTo-Json | Set-Content $script:upNextSkipFile -Encoding utf8 } catch {}
+    try { Save-DataFile $script:upNextSkipFile ([pscustomobject]$script:upNextSkip | ConvertTo-Json) } catch {}
 }
 function Remove-UpNextEntry([string]$path) {
     $script:upNextSkip[$path.ToLower()] = [pscustomobject]@{
@@ -2837,14 +2889,10 @@ function Get-VlcResumeSeconds {
 # WATCHING on the strength of a position nothing has used for weeks.
 $resumeFile = Join-Path $script:dataDir 'resume.json'
 $resumeMap = @{}
-if (Test-Path $resumeFile) {
-    try {
-        (Get-Content $resumeFile -Raw | ConvertFrom-Json).PSObject.Properties |
-            ForEach-Object { $resumeMap[$_.Name] = $_.Value }
-    } catch {}
-}
+$saved = Read-DataFile $resumeFile
+if ($saved) { $saved.PSObject.Properties | ForEach-Object { $resumeMap[$_.Name] = $_.Value } }
 function Save-ResumeMap {
-    try { [pscustomobject]$script:resumeMap | ConvertTo-Json | Set-Content $script:resumeFile -Encoding utf8 } catch {}
+    try { Save-DataFile $script:resumeFile ([pscustomobject]$script:resumeMap | ConvertTo-Json) } catch {}
 }
 function Set-Resume([string]$path, [int]$seconds, [string]$last) {
     if (-not $last) { $last = [DateTime]::Now.ToString('s') }
@@ -3722,7 +3770,13 @@ $noticeShown = $false
 # the startup hotkey cycle had to report - that ran long before this
 # variable existed, and its one failure mode is precisely the kind that
 # shows nothing anywhere else.
-$pendingNotice = $script:hotkeyUpdateNotice
+$pendingNotice = if ($script:dataNotice) { $script:dataNotice } else { $script:hotkeyUpdateNotice }
+# For after a Draw-All, wherever something may have been left to say.
+function Show-PendingNotice {
+    if (-not $script:pendingNotice) { return }
+    Show-Notice $script:pendingNotice
+    $script:pendingNotice = $null
+}
 function Show-Notice([string]$text) {
     Write-At 15 4 (Pad $text ($W - 16)) $theme.Notice
     $script:noticeShown = $true
@@ -3934,15 +3988,15 @@ function Get-PadKey {
     foreach ($m in $PAD_BUTTONS) {
         if ($fresh -band $m.Mask) {
             $script:padHeld = if ($m.Repeat) {
-                @{ Mask = $m.Mask; Key = $m.Key; Until = [Environment]::TickCount + $PAD_DELAY }
+                @{ Mask = $m.Mask; Key = $m.Key; Until = [CLI.Native]::GetTickCount64() + $PAD_DELAY }
             } else { $null }
             return $m.Key
         }
     }
     if ($script:padHeld) {
         if (-not ($b -band $script:padHeld.Mask)) { $script:padHeld = $null }
-        elseif ([Environment]::TickCount -ge $script:padHeld.Until) {
-            $script:padHeld.Until = [Environment]::TickCount + $PAD_REPEAT
+        elseif ([CLI.Native]::GetTickCount64() -ge $script:padHeld.Until) {
+            $script:padHeld.Until = [CLI.Native]::GetTickCount64() + $PAD_REPEAT
             return $script:padHeld.Key
         }
     }
@@ -4184,8 +4238,8 @@ function Read-InputKey {
         # and hands the desktop back smaller, frames get dragged), and a
         # buffer wider than the window means a scrollbar until the next
         # keypress triggered a redraw. Re-pin the buffer promptly instead.
-        if ([Environment]::TickCount -ge $script:bufferCheckNext) {
-            $script:bufferCheckNext = [Environment]::TickCount + 300
+        if ([CLI.Native]::GetTickCount64() -ge $script:bufferCheckNext) {
+            $script:bufferCheckNext = [CLI.Native]::GetTickCount64() + 300
             # First, undo any minimize/restore damage (an eaten taskbar
             # click, a window restored off-screen): a heal changes the
             # console size, and the resize check just below then redraws
@@ -4216,8 +4270,8 @@ function Read-InputKey {
             }
             # clock/battery refresh (suppressed while a modal owns the screen)
             if (-not $script:inModal) {
-                if ([Environment]::TickCount -ge $script:batteryNext) {
-                    $script:batteryNext = [Environment]::TickCount + 60000
+                if ([CLI.Native]::GetTickCount64() -ge $script:batteryNext) {
+                    $script:batteryNext = [CLI.Native]::GetTickCount64() + 60000
                     $b = $null
                     try { $b = (Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue |
                                 Select-Object -First 1).EstimatedChargeRemaining } catch {}
@@ -4235,6 +4289,9 @@ function Read-InputKey {
                     if ($stNow.Length + 2 -gt $script:statusReserved) { Draw-All }
                     else { Draw-Status }
                 }
+                # Anything startup had to say waits for here: the first
+                # tick's own redraws (above) would have wiped it.
+                Show-PendingNotice
             }
         }
         Start-Sleep -Milliseconds 16
@@ -4862,9 +4919,9 @@ function Show-ItemMenu {
 function Wait-ForUninstall($manifest, [int]$ms, [bool]$stopOnFocus = $false, [bool]$keepFront = $false,
                           $hideSteamAfter = $null) {
     if (-not $manifest) { return $false }   # never found it: nothing to watch
-    $until = [Environment]::TickCount + $ms
+    $until = [CLI.Native]::GetTickCount64() + $ms
     $grabs = 0
-    while ([Environment]::TickCount -lt $until) {
+    while ([CLI.Native]::GetTickCount64() -lt $until) {
         Start-Sleep -Milliseconds 200
         # Whatever Steam has just put on screen goes away again the moment
         # it appears, so it is never left sitting in front of the menu.
@@ -5126,6 +5183,13 @@ public static class Bin {
     static extern int Run64(ref Op64 op);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHFileOperationW")]
     static extern int Run32(ref Op32 op);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern bool GetVolumeNameForVolumeMountPointW(string root, System.Text.StringBuilder name, int len);
+    // "C:\" -> "\\?\Volume{guid}\", "" when there is no telling.
+    public static string Volume(string root) {
+        var sb = new System.Text.StringBuilder(64);
+        return GetVolumeNameForVolumeMountPointW(root, sb, 64) ? sb.ToString() : "";
+    }
     // What a folder (or file) takes up, links not followed.
     public static long Size(string path) {
         long total = 0;
@@ -5160,15 +5224,34 @@ public static class Bin {
 '@
 } catch {}
 
-# Windows keeps a Recycle Bin on fixed drives only - a USB stick, a card or a
-# network share deletes for good - so the confirmation can say which it is.
-function Test-RecycleDrive([string]$path) {
+# Why deleting this would be for good, '' when it would reach the Recycle Bin
+# - so the confirmation can say which it is. Windows keeps a bin on fixed
+# drives only (not a USB stick, a card or a network share), it can be turned
+# off, and anything bigger than the bin's size limit skips it without a word.
+function Get-RecycleProblem([string]$path, [long]$size = 0) {
+    $none = 'this drive has no Recycle Bin'
     try {
         $root = [System.IO.Path]::GetPathRoot($path)
-        if (-not $root -or $root.StartsWith('\\')) { return $false }
-        return ((New-Object System.IO.DriveInfo $root).DriveType -eq [System.IO.DriveType]::Fixed)
-    } catch { return $false }
+        if (-not $root -or $root.StartsWith('\\')) { return $none }
+        $drive = New-Object System.IO.DriveInfo $root
+        if ($drive.DriveType -ne [System.IO.DriveType]::Fixed) { return $none }
+        $exp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion'
+        $off = 'the Recycle Bin is turned off'
+        if ((Get-ItemProperty "$exp\Policies\Explorer" -ErrorAction SilentlyContinue).NoRecycleFiles -eq 1) { return $off }
+        $bin = $null
+        if ([CLIntRecycle.Bin]::Volume($root) -match '\{[0-9A-Fa-f-]+\}') {
+            $bin = Get-ItemProperty "$exp\Explorer\BitBucket\Volume\$($Matches[0])" -ErrorAction SilentlyContinue
+        }
+        if ($bin.NukeOnDelete -eq 1) { return $off }
+        # Windows' own default until it writes one: 10% of the first 40 GB
+        # and 5% of the rest.
+        $max = if ($null -ne $bin.MaxCapacity) { [long]$bin.MaxCapacity * 1MB }
+               else { [long]([Math]::Min($drive.TotalSize, 40GB) * 0.1 + [Math]::Max(0, $drive.TotalSize - 40GB) * 0.05) }
+        if ($size -gt $max) { return 'too big for the Recycle Bin' }
+        return ''
+    } catch { return $none }
 }
+function Test-RecycleDrive([string]$path) { return -not (Get-RecycleProblem $path) }
 
 # Y-menu "Delete" on a Files-tab file or folder. Always asks first, with No
 # on top and the cursor on it: unlike quitting, nothing undoes this from
@@ -5180,7 +5263,8 @@ function Remove-FileItem($it) {
     $path = ([string]$it.Path).TrimEnd('\')
     $isDir = $it.Type -eq 'Dir'
     $leaf = [System.IO.Path]::GetFileName($path)
-    $recycle = Test-RecycleDrive $path
+    $forGood = Get-RecycleProblem $path ([CLIntRecycle.Bin]::Size($path))
+    $recycle = -not $forGood
     if ($isDir) {
         $n = @(Get-ChildItem -LiteralPath $path -File -Recurse -Force -ErrorAction SilentlyContinue).Count
         $files = if ($n -eq 1) { '1 FILE' } else { "$n FILES" }
@@ -5190,7 +5274,7 @@ function Remove-FileItem($it) {
         $title = "DELETE ${leaf}?"
     }
     $yes = if ($recycle) { 'Yes - move it to the Recycle Bin' }
-           else          { 'Yes - delete it for good (this drive has no Recycle Bin)' }
+           else          { "Yes - delete it for good ($forGood)" }
     if ((Pick-Option $title @('No - keep it', $yes)) -ne 1) { return $false }
 
     $ok = $false
@@ -6411,7 +6495,7 @@ try {
                                 # tabs, theme, text size, toggles - all of
                                 # settings.json. History files stay (that is
                                 # what clear history is for).
-                                Remove-Item (Join-Path $script:dataDir 'settings.json') -Force -ErrorAction SilentlyContinue
+                                Remove-DataFile $settingsFile
                                 if ($script:instanceMutex) {
                                     try { $script:instanceMutex.ReleaseMutex() } catch {}
                                     $script:instanceMutex.Dispose()
@@ -6434,20 +6518,21 @@ try {
                                         # would otherwise refill the section on
                                         # the spot. See Clear-RecentMap.
                                         Clear-RecentMap
+                                        Remove-Item "$($script:recentFile).bak" -Force -ErrorAction SilentlyContinue
                                     }
                                     if ($c -eq 1 -or $c -eq 2) {
                                         $script:watchMap = @{}
-                                        Remove-Item (Join-Path $script:dataDir 'watch-history.json') -Force -ErrorAction SilentlyContinue
+                                        Remove-DataFile $script:watchFile
                                         # Resume positions are video history too:
                                         # leaving them behind would empty the play
                                         # counts and keep CURRENTLY WATCHING full.
                                         $script:resumeMap = @{}
-                                        Remove-Item $script:resumeFile -Force -ErrorAction SilentlyContinue
+                                        Remove-DataFile $script:resumeFile
                                         # Nothing is finished any more, so no
                                         # UP NEXT suggestion is outstanding and
                                         # every dismissal of one is dead weight.
                                         $script:upNextSkip = @{}
-                                        Remove-Item $script:upNextSkipFile -Force -ErrorAction SilentlyContinue
+                                        Remove-DataFile $script:upNextSkipFile
                                     }
                                     Build-Tabs
                                     $script:pendingNotice = 'History cleared'
@@ -6567,10 +6652,7 @@ try {
                     $script:items    = @(Get-TabItems $tab)
                     $script:selected = [Math]::Min($selected, [Math]::Max(0, $items.Count - 1))
                     Draw-All
-                    if ($script:pendingNotice) {
-                        Show-Notice $script:pendingNotice
-                        $script:pendingNotice = $null
-                    }
+                    Show-PendingNotice
                     break
                 }
                 if ($cur.Type -eq 'Files') {
@@ -6872,6 +6954,7 @@ try {
                     }
                     while ([Console]::KeyAvailable) { [Console]::ReadKey($true) | Out-Null }
                     Draw-All
+                    Show-PendingNotice   # a player that failed says so here
                     break
                 }
                 $g = $items[$selected]
@@ -6890,83 +6973,97 @@ try {
                 Write-Host "   /|   |\    $(if ($opening) { 'close it to come back' } else { 'GLHF o7' })" -ForegroundColor $theme.Info
                 Write-Host "    ^^^^^" -ForegroundColor $theme.Info
                 Write-Host ""
-                $tdpWatts = Get-GameTdp $g
-                $prevTdp = $null
-                if ($g.MaProfile) {
-                    # Motion Assistant owns this game's TDP; a stale saved
-                    # setting from before the profile existed is ignored.
-                    $tdpWatts = 0
-                    Write-Host "   TDP: managed by Motion Assistant ($($g.MaProfile).ini)" -ForegroundColor DarkYellow
-                }
-                $tdpLend = $null
-                if ($tdpEnabled -and $tdpWatts) {
-                    $prevTdp = Get-CurrentTdp
-                    # Before the game exists, like the gyro key: MA reads the
-                    # profile when the game takes the foreground.
-                    $tdpLend = Set-GameTdpLend $tdpWatts
-                    Set-Tdp $tdpWatts ($tdpWatts + 1) $tdpWatts
-                    Write-Host "   TDP: $($tdpWatts)W (reverts on exit)" -ForegroundColor $theme.Notice
-                }
-                # Flip MA's gyro key before the game exists: MA reads the
-                # profile when it detects the new process, so the value has
-                # to already be there for that read to pick it up.
+                $prevTdp   = $null
+                $tdpLend   = $null
                 $gyroState = $null
-                $gyroMode  = $null
-                if ($script:gyroEnabled -and -not $opening) { $gyroMode = Get-GameGyro $g }
-                if ($gyroMode) {
-                    $gyroTrig  = Get-GameGyroTrigger $g
-                    $gyroState = Set-GameGyroOn $g $gyroMode $gyroTrig
-                    if ($gyroState) {
-                        $when = $(if ($gyroTrig -eq $script:GYRO_TRIG_NONE) { '' }
-                                  else { ", $(Get-GyroTriggerLabel $gyroTrig)" })
-                        Write-Host "   Gyro: $(Get-GyroModeLabel $gyroMode $g)$when (reverts on exit)" -ForegroundColor $theme.Notice
-                        # Said here rather than in the menu because this is the
-                        # moment it matters: MA picks the trigger up when it
-                        # starts, so until it has, the gyro would sit waiting
-                        # for a trigger press it is not watching for.
-                        if ($gyroTrig -ne $script:GYRO_TRIG_NONE -and -not (Test-GyroArmed)) {
-                            Write-Host "   Motion Assistant hasn't restarted since you set that button, so it" -ForegroundColor DarkYellow
-                            Write-Host "   isn't watching for it yet - the gyro will stay still until it has." -ForegroundColor DarkYellow
-                        }
-                        # The stick+button pairing needs MA's HidHide+Auto
-                        # Cloak (see Get-GyroStickWarning). The menu said so
-                        # when it was picked; said again here because this
-                        # broken state persists across sessions and this is
-                        # the moment the gyro is about to sit dead.
-                        if ($gyroMode -eq $script:GYRO_STICK -and $gyroTrig -ne $script:GYRO_TRIG_NONE) {
-                            $stickWarn = Get-GyroStickWarning
-                            if ($stickWarn) { Write-Host "   $stickWarn" -ForegroundColor DarkYellow }
+                $launchErr = $null
+                $t0        = [DateTime]::Now
+                # Whatever goes wrong in here - a shortcut to nothing, a
+                # declined prompt - the reverts below must still run: TDP and
+                # Motion Assistant's profile are only borrowed.
+                try {
+                    $tdpWatts = Get-GameTdp $g
+                    if ($g.MaProfile) {
+                        # Motion Assistant owns this game's TDP; a stale saved
+                        # setting from before the profile existed is ignored.
+                        $tdpWatts = 0
+                        Write-Host "   TDP: managed by Motion Assistant ($($g.MaProfile).ini)" -ForegroundColor DarkYellow
+                    }
+                    if ($tdpEnabled -and $tdpWatts) {
+                        $prevTdp = Get-CurrentTdp
+                        # Before the game exists, like the gyro key: MA reads the
+                        # profile when the game takes the foreground.
+                        $tdpLend = Set-GameTdpLend $tdpWatts
+                        Set-Tdp $tdpWatts ($tdpWatts + 1) $tdpWatts
+                        Write-Host "   TDP: $($tdpWatts)W (reverts on exit)" -ForegroundColor $theme.Notice
+                    }
+                    # Flip MA's gyro key before the game exists: MA reads the
+                    # profile when it detects the new process, so the value has
+                    # to already be there for that read to pick it up.
+                    $gyroMode  = $null
+                    if ($script:gyroEnabled -and -not $opening) { $gyroMode = Get-GameGyro $g }
+                    if ($gyroMode) {
+                        $gyroTrig  = Get-GameGyroTrigger $g
+                        $gyroState = Set-GameGyroOn $g $gyroMode $gyroTrig
+                        if ($gyroState) {
+                            $when = $(if ($gyroTrig -eq $script:GYRO_TRIG_NONE) { '' }
+                                      else { ", $(Get-GyroTriggerLabel $gyroTrig)" })
+                            Write-Host "   Gyro: $(Get-GyroModeLabel $gyroMode $g)$when (reverts on exit)" -ForegroundColor $theme.Notice
+                            # Said here rather than in the menu because this is the
+                            # moment it matters: MA picks the trigger up when it
+                            # starts, so until it has, the gyro would sit waiting
+                            # for a trigger press it is not watching for.
+                            if ($gyroTrig -ne $script:GYRO_TRIG_NONE -and -not (Test-GyroArmed)) {
+                                Write-Host "   Motion Assistant hasn't restarted since you set that button, so it" -ForegroundColor DarkYellow
+                                Write-Host "   isn't watching for it yet - the gyro will stay still until it has." -ForegroundColor DarkYellow
+                            }
+                            # The stick+button pairing needs MA's HidHide+Auto
+                            # Cloak (see Get-GyroStickWarning). The menu said so
+                            # when it was picked; said again here because this
+                            # broken state persists across sessions and this is
+                            # the moment the gyro is about to sit dead.
+                            if ($gyroMode -eq $script:GYRO_STICK -and $gyroTrig -ne $script:GYRO_TRIG_NONE) {
+                                $stickWarn = Get-GyroStickWarning
+                                if ($stickWarn) { Write-Host "   $stickWarn" -ForegroundColor DarkYellow }
+                            }
                         }
                     }
-                }
-                $steamCold = $cur.Type -eq 'Steam' -and
-                             -not (Get-Process steam -ErrorAction SilentlyContinue)
-                if ($steamCold) {
-                    Write-Host ""
-                    Write-Host "   Steam is starting in the background. Hang on a second..." -ForegroundColor $theme.Notice
-                }
-                $t0 = [DateTime]::Now
-                $script:landingPainted = $false
-                $script:launchResult   = 'Started'   # opened windows have no start to fail
-                if ($cur.Type -eq 'Shortcuts') { Start-Process $g.Path }   # run the .lnk itself
-                elseif ($cur.Type -eq 'Local') {
-                    # An exe that won't start (gone since the list was read, a
-                    # declined prompt) still goes through the reverts below.
-                    try { Start-LocalGame $g } catch { $script:launchResult = 'TimedOut' }
-                }
-                else { Start-SteamGame $g.LaunchId }
-                if ($script:launchResult -ne 'Started') {
-                    # nothing to wait for
-                } elseif ($opening) {
-                    # No process to watch: follow the window it opened, and
-                    # return the moment it closes or the user comes back to us.
-                    Wait-ForOpenedWindow
-                } else {
-                    # GetNewClosure pins $g/$t0 to their values here - the block
-                    # runs inside Wait-ForGameExit, and dynamic scoping must not
-                    # pick up any same-named local there.
-                    $landSb = { Draw-LandingScreen $g $t0 }.GetNewClosure()
-                    Wait-ForGameExit $g $(if ($prevTdp) { $tdpWatts } else { 0 }) $(if ($steamCold) { 240 } else { 90 }) $landSb
+                    $steamCold = $cur.Type -eq 'Steam' -and
+                                 -not (Get-Process steam -ErrorAction SilentlyContinue)
+                    if ($steamCold) {
+                        Write-Host ""
+                        Write-Host "   Steam is starting in the background. Hang on a second..." -ForegroundColor $theme.Notice
+                    }
+                    $t0 = [DateTime]::Now
+                    $script:landingPainted = $false
+                    $script:launchResult   = 'Started'   # opened windows have no start to fail
+                    if ($cur.Type -eq 'Shortcuts') { Start-Process $g.Path }   # run the .lnk itself
+                    elseif ($cur.Type -eq 'Local') {
+                        # An exe that won't start (gone since the list was read, a
+                        # declined prompt) still goes through the reverts below.
+                        try { Start-LocalGame $g } catch { $script:launchResult = 'TimedOut' }
+                    }
+                    else { Start-SteamGame $g.LaunchId }
+                    if ($script:launchResult -ne 'Started') {
+                        # nothing to wait for
+                    } elseif ($opening) {
+                        # No process to watch: follow the window it opened, and
+                        # return the moment it closes or the user comes back to us.
+                        Wait-ForOpenedWindow
+                    } else {
+                        # GetNewClosure pins $g/$t0 to their values here - the block
+                        # runs inside Wait-ForGameExit, and dynamic scoping must not
+                        # pick up any same-named local there.
+                        $landSb = { Draw-LandingScreen $g $t0 }.GetNewClosure()
+                        Wait-ForGameExit $g $(if ($prevTdp) { $tdpWatts } else { 0 }) $(if ($steamCold) { 240 } else { 90 }) $landSb
+                    }
+                } catch {
+                    $launchErr = $_
+                    $script:launchResult = 'Failed'
+                    try {
+                        "$(Get-Date -Format s)  launch: $($_.Exception.Message)`n$($_.ScriptStackTrace)`n" |
+                            Add-Content (Join-Path $script:dataDir 'error.log')
+                    } catch {}
                 }
                 # The game is gone: get back on screen BEFORE the TDP revert
                 # and re-sorting below so the desktop never shows through.
@@ -6987,7 +7084,7 @@ try {
                 # The profile first, so MA's next read (the menu taking the
                 # foreground) can't hand the game's wattage back.
                 Restore-GameTdpLend $tdpLend
-                if ($prevTdp) { Set-Tdp $prevTdp.Stapm $prevTdp.Fast $prevTdp.Slow }
+                if ($prevTdp) { try { Set-Tdp $prevTdp.Stapm $prevTdp.Fast $prevTdp.Slow } catch {} }
                 # Puts the game's key back so the next game starts from the
                 # user's own setting, and makes sure the profile MA reads now
                 # the menu is in front says off - that read, a few seconds
@@ -7016,6 +7113,9 @@ try {
                 }
                 while ([Console]::KeyAvailable) { [Console]::ReadKey($true) | Out-Null }
                 Draw-All
+                if ($launchErr) {
+                    Show-Notice "$($g.Name) wouldn't start - the reason is in data\error.log"
+                }
                 # A cancelled launch needs no announcement - the user did it.
                 # A silent timeout would look like CLInt shrugged for no reason.
                 if ($script:launchResult -eq 'TimedOut') {

@@ -136,8 +136,8 @@ function Get-MenuKeyStatus([string]$Root) {
 # one honest test of "is the hotkey actually working right now".
 function Wait-MenuKeyStatus([string]$Root, [int]$TimeoutMs = 2500) {
     $p = Get-HotkeyPaths $Root
-    $deadline = [Environment]::TickCount + $TimeoutMs
-    while ([Environment]::TickCount -lt $deadline) {
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    while ([DateTime]::UtcNow -lt $deadline) {
         $s = Get-MenuKeyStatus $Root
         if ($s) { return $s }
         Start-Sleep -Milliseconds 100
@@ -202,8 +202,8 @@ function Stop-HotkeyScript([string]$Root, [int]$TimeoutMs = 3000) {
         New-Item -ItemType Directory -Force $p.Data | Out-Null
         Set-Content -Path $p.Cmd -Value 'exit' -Encoding Ascii
     } catch {}
-    $deadline = [Environment]::TickCount + $TimeoutMs
-    while ([Environment]::TickCount -lt $deadline) {
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    while ([DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 250
         if (-not (Test-HotkeyRunning) -and -not (Test-MenuKeyLive $Root 900)) {
             Remove-Item $p.Cmd -Force -ErrorAction SilentlyContinue

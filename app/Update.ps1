@@ -30,13 +30,20 @@ $localVer = Get-LocalVersion
 # --- Git clone: let git do the work -----------------------------------
 $git = Get-Command git -ErrorAction SilentlyContinue
 if ((Test-Path (Join-Path $root '.git')) -and $git) {
+    # Under Stop, PS 5.1 throws on anything git says on stderr, 2>$null or
+    # not - so being offline never reached the message below.
+    $ErrorActionPreference = 'Continue'
     & git -C $root fetch --quiet 2>$null
     if ($LASTEXITCODE) {
         Write-Host "  Could not reach GitHub (offline?)." -ForegroundColor Yellow
         exit 1
     }
-    $local  = (& git -C $root rev-parse HEAD).Trim()
-    $remote = (& git -C $root rev-parse '@{u}').Trim()
+    $local  = "$(& git -C $root rev-parse HEAD 2>$null)".Trim()
+    $remote = "$(& git -C $root rev-parse '@{u}' 2>$null)".Trim()
+    if (-not $local -or -not $remote -or $LASTEXITCODE) {
+        Write-Host "  This git copy isn't following a branch on GitHub - update it by hand." -ForegroundColor Yellow
+        exit 1
+    }
     if ($local -eq $remote) {
         Remove-Item $marker -Force -ErrorAction SilentlyContinue
         Write-Host "  v$localVer - already the latest." -ForegroundColor Green

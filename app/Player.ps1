@@ -100,6 +100,9 @@ public static extern IntPtr LoadLibraryW(string lpFileName);
 public static extern IntPtr LoadLibraryExW(string lpFileName, IntPtr hFile, uint dwFlags);
 [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
 public static extern bool SetDllDirectoryW(string lpPathName);
+// Not Environment.TickCount: that goes negative after 24.9 days of uptime.
+[DllImport("kernel32.dll")]
+public static extern long GetTickCount64();
 [DllImport("kernel32.dll")]
 private static extern uint SetThreadExecutionState(uint esFlags);
 // Kept on this side of the boundary because PowerShell reads 0x80000000 as
@@ -936,7 +939,7 @@ $osd.Visible         = $false
 
 function Show-Osd([string]$note = '', [int]$ms = 3000) {
     if ($note) { $script:osdNote = $note }
-    $script:osdUntil = [Environment]::TickCount + $ms
+    $script:osdUntil = [CLIntVlc.N]::GetTickCount64() + $ms
     if (-not $osd.Visible) { $osd.Show($form) }
     $osd.Invalidate()
     Sync-SubMargin
@@ -1010,7 +1013,7 @@ $toast.Add_Paint({
 function Show-Note([string]$text, [int]$ms = 3000) {
     $sc = Get-PlayerBounds
     $script:toastText  = Fit $text ($script:cols - 4)
-    $script:toastUntil = [Environment]::TickCount + $ms
+    $script:toastUntil = [CLIntVlc.N]::GetTickCount64() + $ms
     # A cell of quiet either side of the text, the strip's own padding above
     # and below, and a margin off the screen's edges. The margin is the cell
     # WIDTH on both sides - a cell is taller than it is wide, so using the
@@ -1180,7 +1183,7 @@ $osd.Add_MouseDown({
     $script:seekTo   = 0
     $script:dragSec  = Get-BarSecondsAt $e.X
     Set-PlayTime $script:dragSec
-    $script:dragSeekAt = [Environment]::TickCount
+    $script:dragSeekAt = [CLIntVlc.N]::GetTickCount64()
     Show-Osd '' 600000
 })
 
@@ -1189,10 +1192,10 @@ $osd.Add_MouseMove({
     if ($script:dragging) {
         $script:dragSec   = Get-BarSecondsAt $e.X
         $script:lastTime  = $script:dragSec
-        $script:seekGuard = [Environment]::TickCount + 700
-        if ([Environment]::TickCount - $script:dragSeekAt -ge 250) {
+        $script:seekGuard = [CLIntVlc.N]::GetTickCount64() + 700
+        if ([CLIntVlc.N]::GetTickCount64() - $script:dragSeekAt -ge 250) {
             Set-PlayTime $script:dragSec
-            $script:dragSeekAt = [Environment]::TickCount
+            $script:dragSeekAt = [CLIntVlc.N]::GetTickCount64()
         }
         $osd.Invalidate()
     } else {
@@ -1541,7 +1544,7 @@ function Invoke-Seek([int]$delta) {
     if ($script:lastLen -gt 0) { $new = [Math]::Min($new, ($script:lastLen - 3) * 1000) }
     [CLIntVlc.N]::libvlc_media_player_set_time($script:mp, [long]$new)
     $script:lastTime  = [int]($new / 1000)
-    $script:seekGuard = [Environment]::TickCount + 700
+    $script:seekGuard = [CLIntVlc.N]::GetTickCount64() + 700
     # Keeps a resume's remaining re-asks, now aimed at the new spot - the
     # same slow drive that held the resume up can drop this one too.
     $retries = $(if ($script:landSec -ge 0) { $script:landRetry } else { 0 })
@@ -1557,7 +1560,7 @@ function Set-PlayTime([int]$sec) {
     $sec = [Math]::Max(0, [Math]::Min($sec, $script:lastLen - 3))
     [CLIntVlc.N]::libvlc_media_player_set_time($script:mp, ([long]$sec) * 1000)
     $script:lastTime  = $sec
-    $script:seekGuard = [Environment]::TickCount + 700
+    $script:seekGuard = [CLIntVlc.N]::GetTickCount64() + 700
     Set-SeekTarget $sec
 }
 
@@ -1567,7 +1570,7 @@ function Set-PlayTime([int]$sec) {
 # carries a resume's remaining retries over to its own target, so they
 # re-ask for the new spot and never drag the film back to the old one.
 function Set-SeekTarget([int]$sec, [int]$retries = 0) {
-    $now = [Environment]::TickCount
+    $now = [CLIntVlc.N]::GetTickCount64()
     $script:landSec     = $sec
     $script:landUntil   = $now + 5000
     $script:landRetry   = $retries
@@ -1592,7 +1595,7 @@ function Toggle-Pause {
     $script:paused = -not $script:paused
     [CLIntVlc.N]::libvlc_media_player_set_pause($script:mp, $(if ($script:paused) { 1 } else { 0 }))
     if ($script:paused) {
-        $script:pausedAt   = [Environment]::TickCount
+        $script:pausedAt   = [CLIntVlc.N]::GetTickCount64()
         $script:pausedAway = $false
     } else {
         # Embedded libvlc can come out of a pause with the audio running and
@@ -1624,12 +1627,12 @@ function Toggle-Pause {
         # count standing still while the clock moved - was tried first and
         # did not fire: the engine goes on counting frames it hands to
         # stale surfaces, so a stuck picture looked like a playing one.)
-        $long = ([Environment]::TickCount - $script:pausedAt) -ge $script:SHORT_PAUSE_MS
+        $long = ([CLIntVlc.N]::GetTickCount64() - $script:pausedAt) -ge $script:SHORT_PAUSE_MS
         if ($long -or $script:pausedAway) {
             $t = [CLIntVlc.N]::libvlc_media_player_get_time($script:mp)
             if ($t -ge 0) {
                 [CLIntVlc.N]::libvlc_media_player_set_time($script:mp, $t)
-                $script:seekGuard = [Environment]::TickCount + 700
+                $script:seekGuard = [CLIntVlc.N]::GetTickCount64() + 700
             }
         }
     }
@@ -1661,7 +1664,7 @@ function Adjust-Volume([int]$delta) {
 # nothing to step to says nothing at all.
 function Test-TracksPending {
     if ($null -eq $script:tracksUntil) { return $true }
-    return [Environment]::TickCount -lt $script:tracksUntil
+    return [CLIntVlc.N]::GetTickCount64() -lt $script:tracksUntil
 }
 
 function Step-Spu {
@@ -1822,7 +1825,7 @@ function Read-Pad {
     foreach ($m in $PAD) {
         if ($fresh -band $m.Mask) {
             $script:padHeld = if ($m.Repeat) {
-                @{ Mask = $m.Mask; Do = $m.Do; Until = [Environment]::TickCount + $PAD_DELAY }
+                @{ Mask = $m.Mask; Do = $m.Do; Until = [CLIntVlc.N]::GetTickCount64() + $PAD_DELAY }
             } else { $null }
             & $m.Do
             return
@@ -1830,8 +1833,8 @@ function Read-Pad {
     }
     if ($script:padHeld) {
         if (-not ($b -band $script:padHeld.Mask)) { $script:padHeld = $null }
-        elseif ([Environment]::TickCount -ge $script:padHeld.Until) {
-            $script:padHeld.Until = [Environment]::TickCount + $PAD_REPEAT
+        elseif ([CLIntVlc.N]::GetTickCount64() -ge $script:padHeld.Until) {
+            $script:padHeld.Until = [CLIntVlc.N]::GetTickCount64() + $PAD_REPEAT
             & $script:padHeld.Do
         }
     }
@@ -1868,21 +1871,21 @@ function Read-Mouse {
     elseif ($pos -ne $script:mousePos) {
         $script:mousePos = $pos
         if ($mine) {
-            $script:mouseAt = [Environment]::TickCount
+            $script:mouseAt = [CLIntVlc.N]::GetTickCount64()
             if ($script:cursorHidden) { [Windows.Forms.Cursor]::Show(); $script:cursorHidden = $false }
             # Extend, never shorten: a paused film's strip is meant to stay.
-            $until = [Environment]::TickCount + $script:MOUSE_IDLE_MS
+            $until = [CLIntVlc.N]::GetTickCount64() + $script:MOUSE_IDLE_MS
             if (-not $osd.Visible -or $script:osdUntil -lt $until) { Show-Osd '' $script:MOUSE_IDLE_MS }
         }
     }
     if ($script:isFull -and -not $script:cursorHidden -and -not $script:dragging -and -not $overOsd -and
-        ([Environment]::TickCount - $script:mouseAt) -ge $script:MOUSE_IDLE_MS) {
+        ([CLIntVlc.N]::GetTickCount64() - $script:mouseAt) -ge $script:MOUSE_IDLE_MS) {
         [Windows.Forms.Cursor]::Hide(); $script:cursorHidden = $true
     }
 
     $down = ([CLIntVlc.N]::GetAsyncKeyState(0x01) -band 0x8000) -ne 0
     if ($down -and -not $script:lmbPrev -and $mine -and -not $overOsd) {
-        $now = [Environment]::TickCount
+        $now = [CLIntVlc.N]::GetTickCount64()
         if (($now - $script:lastClick) -le $script:dblClickMs) {
             $script:lastClick = -1000000
             Toggle-PlayerDisplay
@@ -1919,7 +1922,7 @@ $timer.Add_Tick({
     $len = [CLIntVlc.N]::libvlc_media_player_get_length($script:mp)
     if ($len -gt 0) { $script:lastLen = [int]($len / 1000) }
     $t = [CLIntVlc.N]::libvlc_media_player_get_time($script:mp)
-    $now = [Environment]::TickCount
+    $now = [CLIntVlc.N]::GetTickCount64()
     if ($script:landSec -ge 0 -and -not $script:dragging) {
         if ($t -ge 0 -and (Test-SeekLanded $t)) {
             $script:landSec = -1
@@ -1955,7 +1958,7 @@ $timer.Add_Tick({
     if ($script:seekTo -gt 0 -and $st -eq 3 -and $script:lastLen -gt 0) {
         [CLIntVlc.N]::libvlc_media_player_set_time($script:mp, [long]($script:seekTo * 1000))
         $script:lastTime  = $script:seekTo
-        $script:seekGuard = [Environment]::TickCount + 700
+        $script:seekGuard = [CLIntVlc.N]::GetTickCount64() + 700
         Set-SeekTarget $script:seekTo 2
         $script:seekTo = 0
         Show-Osd ("Resumed at " + (Format-Time $script:lastTime)) 4000
@@ -1982,7 +1985,7 @@ $timer.Add_Tick({
     # between two ticks), not from the open: a slow drive can spend longer
     # than that just getting there.
     if ($null -eq $script:tracksUntil -and ($st -eq 3 -or $st -eq 4)) {
-        $script:tracksUntil = [Environment]::TickCount + 5000
+        $script:tracksUntil = [CLIntVlc.N]::GetTickCount64() + 5000
     }
     #
     # A file the user has picked tracks for before (X/Y - see
@@ -2059,7 +2062,7 @@ $timer.Add_Tick({
         # it up - it must not vanish from under the thing about to click it.
         $held = $script:dragging -or
                 (-not $script:cursorHidden -and $osd.Bounds.Contains([Windows.Forms.Cursor]::Position))
-        if (-not $script:osdPinned -and -not $held -and $script:osdUntil -and [Environment]::TickCount -gt $script:osdUntil) {
+        if (-not $script:osdPinned -and -not $held -and $script:osdUntil -and [CLIntVlc.N]::GetTickCount64() -gt $script:osdUntil) {
             $script:osdNote = ''
             Hide-Osd
         } else {
@@ -2068,7 +2071,7 @@ $timer.Add_Tick({
     }
     Sync-SubMargin
 
-    if ($toast.Visible -and $script:toastUntil -and [Environment]::TickCount -gt $script:toastUntil) {
+    if ($toast.Visible -and $script:toastUntil -and [CLIntVlc.N]::GetTickCount64() -gt $script:toastUntil) {
         $script:toastText  = ''
         $script:toastUntil = 0
         $toast.Hide()
@@ -2087,7 +2090,7 @@ $form.Add_Resize({
     if ($form.WindowState -eq 'Minimized') {
         if ($script:mp -ne [IntPtr]::Zero -and -not $script:paused) {
             $script:paused   = $true
-            $script:pausedAt = [Environment]::TickCount
+            $script:pausedAt = [CLIntVlc.N]::GetTickCount64()
             [CLIntVlc.N]::libvlc_media_player_set_pause($script:mp, 1)
         }
         # Put away is put away, however the pause came about: the resume

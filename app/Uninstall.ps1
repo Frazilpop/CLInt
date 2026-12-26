@@ -44,13 +44,14 @@ if (-not (Read-YesNo 'Uninstall CLInt from this machine?')) {
 Write-Host ""
 
 # --- 1. Stop anything running ------------------------------------------
-# CLInt itself (a powershell running this folder's CLInt.ps1/Launch.ps1)
+# CLInt itself (a powershell running this folder's CLInt.ps1/Launch.ps1,
+# or its video player)
 # and the global hotkey script. Matched by command line, not window title,
 # so a hidden or minimized instance is caught too; killing the powershell
 # closes its conhost window with it.
 $rootRx = [regex]::Escape($root)
 foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" |
-        Where-Object { $_.CommandLine -match $rootRx -and $_.CommandLine -match '(CLInt|Launch)\.ps1' })) {
+        Where-Object { $_.CommandLine -match $rootRx -and $_.CommandLine -match '(CLInt|Launch|Player)\.ps1' })) {
     try { Stop-Process -Id $p.ProcessId -Force -Confirm:$false } catch {}
     Write-Host "  Stopped running CLInt (PID $($p.ProcessId))" -ForegroundColor Green
 }
@@ -100,31 +101,54 @@ if ((Get-ItemProperty $runKey -Name 'CLInt' -ErrorAction SilentlyContinue)) {
 }
 
 # --- 3. Motion Assistant's own config ------------------------------------
-# The per-game gyro trigger needs Motion Assistant to read a trigger from its
-# general profile when it starts, so CLInt borrows a slot there and notes
-# what was in it. That note is the only thing that knows how to undo it, so
-# it is spent here rather than deleted with the rest of data\ - leaving a
-# trigger behind in someone's profile would quietly gate their own gyro
-# forever after CLInt was gone.
-$armer = Join-Path $root 'data\gyro-armer.txt'
-if (Test-Path $armer) {
+# CLInt borrows settings in Motion Assistant's profiles: the video profile,
+# gyro and wattage while a film or game is up (still out if it was stopped
+# just now, or crashed), and a gyro trigger slot for as long as any game uses
+# one. Each has a note in data\ of what was there before, and that note is
+# the only thing that knows how to undo it - so they are spent here rather
+# than deleted with the rest of data\. The trigger goes last: it was borrowed
+# first, so its note holds the oldest values.
+$dataDir = Join-Path $root 'data'
+$gaveBack = $false
+$video = Join-Path $dataDir 'ma-video-restore.txt'
+if (Test-Path $video) {
     try {
-        Add-Type -Namespace CLIntUnIni -Name Api -MemberDefinition @'
+        $bits = ((Get-Content $video -Raw) -split "`r?`n")[0] -split "`t"
+        if ($bits.Count -ge 2 -and $bits[0] -and (Test-Path -LiteralPath $bits[1])) {
+            Copy-Item -LiteralPath $bits[1] -Destination $bits[0] -Force
+            Remove-Item -LiteralPath $bits[1] -Force -Confirm:$false -ErrorAction SilentlyContinue
+            $gaveBack = $true
+        }
+        Remove-Item $video -Force -Confirm:$false -ErrorAction SilentlyContinue
+    } catch {}
+}
+foreach ($note in @(
+        @{ File = 'gyro-restore.txt'; Keys = @('AutoSimulate', 'simulateType', 'customButton5', 'customButton6') }
+        @{ File = 'tdp-restore.txt';  Keys = @('ACTDP', 'DCTDP', 'AutoSetTDP') }
+        @{ File = 'gyro-armer.txt';   Keys = @('customButton5', 'customButton6') })) {
+    $file = Join-Path $dataDir $note.File
+    if (-not (Test-Path $file)) { continue }
+    try {
+        if (-not ('CLIntUnIni.Api' -as [type])) {
+            Add-Type -Namespace CLIntUnIni -Name Api -MemberDefinition @'
 [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
 public static extern bool WritePrivateProfileString(string section, string key, string val, string path);
 '@
-        $bits = (((Get-Content $armer -Raw) -split "`r?`n")[0] -split "`t")
-        if ($bits.Count -ge 3 -and $bits[0] -and (Test-Path $bits[0])) {
-            foreach ($pair in @(@('customButton5', $bits[1].Trim()), @('customButton6', $bits[2].Trim()))) {
-                $v = $pair[1]
-                if (-not $v) { $v = [NullString]::Value }   # was absent: remove the line
-                [CLIntUnIni.Api]::WritePrivateProfileString('', $pair[0], $v, $bits[0]) | Out-Null
-            }
-            Write-Host "  Restored: Motion Assistant's gyro trigger setting" -ForegroundColor Green
         }
-        Remove-Item $armer -Force -Confirm:$false -ErrorAction SilentlyContinue
+        # path <TAB> one value per key; an older note may name fewer keys
+        $bits = ((Get-Content $file -Raw) -split "`r?`n")[0] -split "`t"
+        if ($bits[0] -and (Test-Path -LiteralPath $bits[0])) {
+            for ($i = 0; $i -lt $note.Keys.Count -and $i + 1 -lt $bits.Count; $i++) {
+                $v = $bits[$i + 1].Trim()
+                if (-not $v) { $v = [NullString]::Value }   # was absent: remove the line
+                [CLIntUnIni.Api]::WritePrivateProfileString('', $note.Keys[$i], $v, $bits[0]) | Out-Null
+            }
+            $gaveBack = $true
+        }
+        Remove-Item $file -Force -Confirm:$false -ErrorAction SilentlyContinue
     } catch {}
 }
+if ($gaveBack) { Write-Host "  Restored: Motion Assistant's own settings" -ForegroundColor Green }
 
 # The CLIntMARestart scheduled task (registered so CLInt can restart Motion
 # Assistant when a newly chosen gyro button needs it). It was registered

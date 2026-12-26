@@ -59,7 +59,10 @@ back up). Delete the folder afterwards if you want CLInt gone completely.
   Motion Assistant's bundled `ryzenadj` (works unelevated because its
   driver is already loaded), re-asserted just after the game starts
   (Motion Assistant's own auto-TDP would otherwise override it moments
-  in) and restored when the game exits. Stored in
+  in) and restored when the game exits. Motion Assistant also pulls the
+  wattage back to its own whenever a game draws more than that, so while the
+  game runs CLInt puts the game's wattage in Motion Assistant's current
+  general profile too, and puts your own values back afterwards. Stored in
   `data\tdp-settings.json`.
 
   The same cycle also has a row in the **Y** menu — **TDP: default / 12W /
@@ -149,8 +152,9 @@ back up). Delete the folder afterwards if you want CLInt gone completely.
   `customButton6` keys) in the profile it is going to apply for that game —
   its per-game profile if it has one, otherwise whichever general profile is
   currently selected — and putting the previous values back afterwards.
-  Nothing else in that profile is touched, so fan curves, TDP and GPU
-  settings are left exactly as you had them. Motion Assistant is only ever
+  The gyro touches nothing else in that profile, so fan curves and GPU
+  settings are left exactly as you had them (a wattage set for the game is
+  borrowed the same way — see TDP above). Motion Assistant is only ever
   restarted for the trigger case above — never for switching gyro on or off
   or changing its type. Your choices per game live in
   `data\gyro-settings.json`.
@@ -286,7 +290,8 @@ section, for when it suggests an episode already seen.
 Any file or folder in a VIDEOS tab can be **deleted** from the same menu.
 CLInt always asks first, with **No** highlighted. On a drive with a Recycle
 Bin it goes there and can be brought back; on a USB stick, memory card or
-network folder it is deleted for good, and the question says so.
+network folder, or when it is bigger than the Recycle Bin allows, it is
+deleted for good, and the question says so.
 
 ## HotKey
 
