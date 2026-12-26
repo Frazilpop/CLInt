@@ -3740,6 +3740,21 @@ function Draw-GameLine([int]$i) {
     }
 }
 
+# The readings behind the corner text. Taken once before the first draw, so
+# the tab bar is fitted against the readout's real width from the start
+# (otherwise the tabs shift when it fills in), then every minute when idle.
+function Update-StatusReadings {
+    $script:batteryNext = [CLI.Native]::GetTickCount64() + 60000
+    $b = $null
+    try { $b = (Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue |
+                Select-Object -First 1).EstimatedChargeRemaining } catch {}
+    $script:batteryPct = if ($null -ne $b) { [int]$b } else { -1 }
+    if ($tdpEnabled) {
+        $script:tdpNowW = -1
+        try { $now = Get-CurrentTdp; if ($now) { $script:tdpNowW = [int][Math]::Round($now.Stapm) } } catch {}
+    }
+}
+
 # Clock / battery, right-aligned on the header's spare row. Battery is
 # hidden automatically when the machine reports none.
 function Get-StatusText {
@@ -4270,17 +4285,7 @@ function Read-InputKey {
             }
             # clock/battery refresh (suppressed while a modal owns the screen)
             if (-not $script:inModal) {
-                if ([CLI.Native]::GetTickCount64() -ge $script:batteryNext) {
-                    $script:batteryNext = [CLI.Native]::GetTickCount64() + 60000
-                    $b = $null
-                    try { $b = (Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue |
-                                Select-Object -First 1).EstimatedChargeRemaining } catch {}
-                    $script:batteryPct = if ($null -ne $b) { [int]$b } else { -1 }
-                    if ($tdpEnabled) {
-                        $script:tdpNowW = -1
-                        try { $t = Get-CurrentTdp; if ($t) { $script:tdpNowW = [int][Math]::Round($t.Stapm) } } catch {}
-                    }
-                }
+                if ([CLI.Native]::GetTickCount64() -ge $script:batteryNext) { Update-StatusReadings }
                 $stNow = Get-StatusText
                 if ($stNow -ne $script:statusLast) {
                     # grown past the reserved corner (TDP first appearing,
@@ -6398,6 +6403,7 @@ try {
                 "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot 'Update.ps1')`" -CheckOnly"
         } catch {}
     }
+    Update-StatusReadings   # before the first draw, so the tabs land where they stay
     Draw-All
     # Drop any keypress still buffered from launching the shortcut (e.g. the
     # Enter that opened it), otherwise it instantly launches the first game.
